@@ -15,8 +15,8 @@ gap-prior EC-namespace repair on):
   ashuf                baseline on the shuffled layout
   bshuf_<win>_<k>      b on the shuffled layout
   brand_<win>_<k>      b with anchors taken from a random unrelated neighbourhood (engine control mode)
-  <fam>_<win>_<k>_m<m> round-2 competition arms: fam in {x, r, xshuf, rshuf, xrand, rrand}, win in {op, g3, bp5k},
-                       k in {0.5, 1.0, 1.5}, m in {1, inf}
+  <fam>_<win>_<k>_m<m> round-2/3 competition arms: fam in {x, r, xshuf, rshuf, xrand, rrand}, win in {op, g3, bp5k},
+                       k in {0.5, 1.0, 1.5}, m in {0.25, 0.5, 1, 2, 4, inf} (finite margins != 1 at bp5k_1.5)
 
 Per task: one engine run; the integrated TSV is streamed once to retain labelled-protein EC scores, the top-3
 proteins of every labelled EC, call counts, and the difference to arm `a` (changed EC scores, new and lost calls
@@ -50,8 +50,16 @@ WINDOWS = {'op': ['--operon-ec-window', 'operon'],
            'g3': ['--operon-ec-window', 'genes', '--operon-ec-window-genes', '3'],
            'bp5k': ['--operon-ec-window', 'bp', '--operon-ec-window-bp', '5000']}
 WEIGHTS = ('0.5', '1.0', '1.5')
+MARGIN_FLAGS = {
+    '0.25': '0.25',
+    '0.5': '0.5',
+    '1': '1.0',
+    '2': '2.0',
+    '4': '4.0',
+    'inf': 'Infinity',
+}
 ARM_RE = re.compile(r'^(b|bgap|bshuf|brand)_(op|g3|bp5k)_(0\.5|1\.0|1\.5)$')
-ARM_V2_RE = re.compile(r'^(x|r|xshuf|rshuf|xrand|rrand)_(op|g3|bp5k)_(0\.5|1\.0|1\.5)_m(1|inf)$')
+ARM_V2_RE = re.compile(r'^(x|r|xshuf|rshuf|xrand|rrand)_(op|g3|bp5k)_(0\.5|1\.0|1\.5)_m(0\.25|0\.5|1|2|4|inf)$')
 
 
 def all_arms() -> list[str]:
@@ -90,8 +98,10 @@ def arm_flags(arm: str) -> tuple[list[str], bool]:
     m2 = ARM_V2_RE.match(arm)
     if m2:
         fam, w, k, mg = m2.groups()
+        if mg not in ('1', 'inf') and (w, k) != ('bp5k', '1.5'):
+            raise ValueError(f'unknown arm {arm}')
         comp = 'exclusive' if fam.startswith('x') else 'relative'
-        margin = '1.0' if mg == '1' else 'Infinity'
+        margin = MARGIN_FLAGS[mg]
         flags = ['--operon-ec-prior', *WINDOWS[w], '--operon-ec-weight', k,
                  '--operon-ec-competition', comp, '--operon-ec-competition-margin', margin]
         if fam.endswith('rand'):
