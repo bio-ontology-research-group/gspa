@@ -1,0 +1,387 @@
+{
+ "arms": {
+  "off": {
+   "batch_stats.tsv": "genome_id\tout_path\tn_claims\tn_integrated\tn_provenance\tmax_iter\tenforce_stage2\tenforce_mode\ttaxon_in_hierarchy\ttaxon_consistency_state\truntime_sec\tused_heap_mb\ttotal_heap_mb\nGCF_000018145.1\t/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/GCF_000018145.1.integrated.tsv\t20892520\t20892520\t20892520\t6\tfalse\trelax\tfalse\ttaxon not in hierarchy: constraints not applied\t654.0306\t55146.4\t98304.0\n",
+   "candidate_universe_preserved": true,
+   "command": [
+    "/usr/bin/time",
+    "-v",
+    "-o",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/resources.txt",
+    "java",
+    "-Xmx96g",
+    "-Djava.io.tmpdir=/scratch/project/k10018/gspa-v3/work/gapfix-regression-15812578/cell-context-95/tmp/context-95/off",
+    "-jar",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/engine/gspa-3.1.0-dev.jar",
+    "integrate",
+    "--batch-manifest",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/manifest.tsv",
+    "--batch-threads",
+    "1",
+    "--go-owl",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/go.owl",
+    "--ec2go",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/ec2go.txt",
+    "--pathways",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/kegg_pathways.tsv",
+    "--modules",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/kegg_modules.tsv",
+    "--reasoner-cache",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/reasoner-cache",
+    "--batch-stats-out",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/batch_stats.tsv",
+    "--pathway-observations",
+    "/scratch/project/k10018/gspa-v3/out/price-context-v1/inputs/observations/GCF_000018145.1.json",
+    "--rlc-suggester",
+    "--suggestions-out",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/GCF_000018145.1.suggestions.tsv",
+    "--reaction-graph",
+    "/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_reactions.tsv",
+    "--reaction-ec-aliases",
+    "/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_Enzyme_Class_Reactions_Aliases_unique.tsv"
+   ],
+   "deleted_large_files_sha256": {
+    "GCF_000018145.1.integrated.tsv.stages.json": "1a8db5055f65680d2bc555947af7cd03903711a50be34ed8995b1c3939e465d5"
+   },
+   "gap_context": {
+    "available": true,
+    "candidate_gap_records": 62,
+    "ec2go_sha256": "98ca99f82e1ec02e4b6dad83be91ca54ddf2c0191839a51eb1f4b9c044da5abd",
+    "genome_id": "GCF_000018145.1",
+    "schema": "gspa.metabolic-gap-context/1",
+    "source": "pathway_observations"
+   },
+   "gap_records": 62,
+   "inputs": {
+    "/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_Enzyme_Class_Reactions_Aliases_unique.tsv": "6cc36738360acb6e33ba242334e517082e27de4f1cf3dc2aed3aae05dc84ca58",
+    "/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_reactions.tsv": "1704b965916324e84bb99088330bf06e6d33526a579f1ba645dbc751590279c7",
+    "/data/hohndor/gspa-v3/price-full-matrix-v2/layout/GCF_000018145.1.layout.tsv": "7559f9f69174cf234b2f90b2048357357a68313308ef449126af5b631f034175",
+    "/data/hohndor/gspa-v3/price-full-matrix-v2/layout/report.json": "f040107e5417e4fa4bdae51189207fd1cf8690ef78eaf64d642517a5f226f3ab",
+    "/data/hohndor/gspa-v3/price-full-matrix-v2/parts/graphec/GCF_000018145.1/claims.jsonl": "9e97fb5389fd3b150485666afe3d7d3160d56852416dd76c092364588394970c",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/engine/gspa-3.1.0-dev.jar": "e6839de5a3e1c51f1888d078d0d2a3416b222bebee8f697e9fcdaad85b22c8e3",
+    "/scratch/project/k10018/gspa-v3/out/price-context-v1/inputs/observations/GCF_000018145.1.json": "261bfb4a7bdedfad0822a94ab2054272c87b6f2a5f8afabcd8e7389be1043d2d"
+   },
+   "max_rss_kb": 100531976,
+   "output": "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/GCF_000018145.1.integrated.tsv",
+   "output_sha256": "212fd20f3d1d8012c1c67a46858aa68f6c2c5684e24253571783bfcea9e526b8",
+   "prediction_rows": 20892520,
+   "published_claims": 20892520,
+   "release_expected_sha256": "212fd20f3d1d8012c1c67a46858aa68f6c2c5684e24253571783bfcea9e526b8",
+   "release_identical": true,
+   "resources.txt": "\tCommand being timed: \"java -Xmx96g -Djava.io.tmpdir=/scratch/project/k10018/gspa-v3/work/gapfix-regression-15812578/cell-context-95/tmp/context-95/off -jar /scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/engine/gspa-3.1.0-dev.jar integrate --batch-manifest /scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/manifest.tsv --batch-threads 1 --go-owl /data/hohndor/gspa-v3/price-production-v1/reference/go.owl --ec2go /data/hohndor/gspa-v3/price-production-v1/reference/ec2go.txt --pathways /data/hohndor/gspa-v3/price-production-v1/reference/kegg_pathways.tsv --modules /data/hohndor/gspa-v3/price-production-v1/reference/kegg_modules.tsv --reasoner-cache /data/hohndor/gspa-v3/price-production-v1/reference/reasoner-cache --batch-stats-out /scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/batch_stats.tsv --pathway-observations /scratch/project/k10018/gspa-v3/out/price-context-v1/inputs/observations/GCF_000018145.1.json --rlc-suggester --suggestions-out /scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/GCF_000018145.1.suggestions.tsv --reaction-graph /data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_reactions.tsv --reaction-ec-aliases /data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_Enzyme_Class_Reactions_Aliases_unique.tsv\"\n\tUser time (seconds): 12900.33\n\tSystem time (seconds): 243.24\n\tPercent of CPU this job got: 1698%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 12:53.84\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 100531976\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 19711\n\tMinor (reclaiming a frame) page faults: 25566481\n\tVoluntary context switches: 1926262\n\tInvoluntary context switches: 61305\n\tSwaps: 0\n\tFile system inputs: 1083688\n\tFile system outputs: 15348936\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+   "returncode": 0,
+   "seconds": 773.9,
+   "stages": [
+    {
+     "ec_claims_checkable": 14317000,
+     "ec_claims_not_checkable": 6575520,
+     "ec_to_go_mapping_available": true,
+     "elapsed_seconds": 13.633499919,
+     "mapped_ec_count": 4822,
+     "metabolic_gap_context_available": true,
+     "metabolic_gap_records": 62,
+     "name": "reference_preparation",
+     "organism_taxon": "NCBITaxon_398580",
+     "status": "executed",
+     "taxon_consistency_state": "taxon not in hierarchy: constraints not applied",
+     "taxon_in_hierarchy": false,
+     "taxon_not_in_hierarchy_count": 1
+    },
+    {
+     "name": "cohort_context",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "elapsed_seconds": 507.335690817,
+     "input_candidates": 0,
+     "name": "evidence_integration",
+     "output_candidates": 20892520,
+     "status": "executed",
+     "suggestions": 0
+    },
+    {
+     "name": "dark_matter",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "elapsed_seconds": 74.472098218,
+     "input_candidates": 20892520,
+     "name": "reaction_context",
+     "output_candidates": 20892520,
+     "status": "executed",
+     "suggestions": 0
+    },
+    {
+     "name": "cross_genome",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "symbolic_enforcement",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "metabolic_refinement",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "agent_completion",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "metabolic_experiments",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "community_metabolism",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "learned_integration",
+     "reason": "learned stage not requested: scores are the legacy heuristic ones (evidence combiner and hand-set priors); no trained model produced them",
+     "status": "skipped"
+    },
+    {
+     "name": "feature_export",
+     "reason": "disabled",
+     "status": "skipped"
+    }
+   ],
+   "wall_seconds": 773.84
+  },
+  "on": {
+   "batch_stats.tsv": "genome_id\tout_path\tn_claims\tn_integrated\tn_provenance\tmax_iter\tenforce_stage2\tenforce_mode\ttaxon_in_hierarchy\ttaxon_consistency_state\truntime_sec\tused_heap_mb\ttotal_heap_mb\nGCF_000018145.1\t/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/GCF_000018145.1.integrated.tsv\t20892520\t20892520\t20892520\t6\tfalse\trelax\tfalse\ttaxon not in hierarchy: constraints not applied\t1622.0485\t54419.4\t98304.0\n",
+   "candidate_universe_preserved": true,
+   "command": [
+    "/usr/bin/time",
+    "-v",
+    "-o",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/resources.txt",
+    "java",
+    "-Xmx96g",
+    "-Djava.io.tmpdir=/scratch/project/k10018/gspa-v3/work/gapfix-regression-15812578/cell-context-95/tmp/context-95/on",
+    "-jar",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/engine/gspa-3.1.0-dev.jar",
+    "integrate",
+    "--batch-manifest",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/manifest.tsv",
+    "--batch-threads",
+    "1",
+    "--go-owl",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/go.owl",
+    "--ec2go",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/ec2go.txt",
+    "--pathways",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/kegg_pathways.tsv",
+    "--modules",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/kegg_modules.tsv",
+    "--reasoner-cache",
+    "/data/hohndor/gspa-v3/price-production-v1/reference/reasoner-cache",
+    "--batch-stats-out",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/batch_stats.tsv",
+    "--pathway-observations",
+    "/scratch/project/k10018/gspa-v3/out/price-context-v1/inputs/observations/GCF_000018145.1.json",
+    "--rlc-suggester",
+    "--suggestions-out",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/GCF_000018145.1.suggestions.tsv",
+    "--reaction-graph",
+    "/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_reactions.tsv",
+    "--reaction-ec-aliases",
+    "/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_Enzyme_Class_Reactions_Aliases_unique.tsv",
+    "--gap-prior-ec-namespace-fix"
+   ],
+   "deleted_large_files_sha256": {
+    "GCF_000018145.1.integrated.tsv.stages.json": "220ae817a4949a074df84aab2808144a73b0fc1daa7ac7953e0b24bfe0bc43ed"
+   },
+   "gap_context": {
+    "available": true,
+    "candidate_gap_records": 62,
+    "ec2go_sha256": "98ca99f82e1ec02e4b6dad83be91ca54ddf2c0191839a51eb1f4b9c044da5abd",
+    "genome_id": "GCF_000018145.1",
+    "schema": "gspa.metabolic-gap-context/1",
+    "source": "pathway_observations"
+   },
+   "gap_records": 62,
+   "inputs": {
+    "/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_Enzyme_Class_Reactions_Aliases_unique.tsv": "6cc36738360acb6e33ba242334e517082e27de4f1cf3dc2aed3aae05dc84ca58",
+    "/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_reactions.tsv": "1704b965916324e84bb99088330bf06e6d33526a579f1ba645dbc751590279c7",
+    "/data/hohndor/gspa-v3/price-full-matrix-v2/layout/GCF_000018145.1.layout.tsv": "7559f9f69174cf234b2f90b2048357357a68313308ef449126af5b631f034175",
+    "/data/hohndor/gspa-v3/price-full-matrix-v2/layout/report.json": "f040107e5417e4fa4bdae51189207fd1cf8690ef78eaf64d642517a5f226f3ab",
+    "/data/hohndor/gspa-v3/price-full-matrix-v2/parts/graphec/GCF_000018145.1/claims.jsonl": "9e97fb5389fd3b150485666afe3d7d3160d56852416dd76c092364588394970c",
+    "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/engine/gspa-3.1.0-dev.jar": "e6839de5a3e1c51f1888d078d0d2a3416b222bebee8f697e9fcdaad85b22c8e3",
+    "/scratch/project/k10018/gspa-v3/out/price-context-v1/inputs/observations/GCF_000018145.1.json": "261bfb4a7bdedfad0822a94ab2054272c87b6f2a5f8afabcd8e7389be1043d2d"
+   },
+   "max_rss_kb": 100737060,
+   "output": "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/GCF_000018145.1.integrated.tsv",
+   "output_sha256": "83c60adc8fd66bf5acda1144cd6de7f283223800676a931158b634a2ff6ddfe5",
+   "prediction_rows": 20892520,
+   "published_claims": 20892520,
+   "release_identical": null,
+   "resources.txt": "\tCommand being timed: \"java -Xmx96g -Djava.io.tmpdir=/scratch/project/k10018/gspa-v3/work/gapfix-regression-15812578/cell-context-95/tmp/context-95/on -jar /scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/engine/gspa-3.1.0-dev.jar integrate --batch-manifest /scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/manifest.tsv --batch-threads 1 --go-owl /data/hohndor/gspa-v3/price-production-v1/reference/go.owl --ec2go /data/hohndor/gspa-v3/price-production-v1/reference/ec2go.txt --pathways /data/hohndor/gspa-v3/price-production-v1/reference/kegg_pathways.tsv --modules /data/hohndor/gspa-v3/price-production-v1/reference/kegg_modules.tsv --reasoner-cache /data/hohndor/gspa-v3/price-production-v1/reference/reasoner-cache --batch-stats-out /scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/batch_stats.tsv --pathway-observations /scratch/project/k10018/gspa-v3/out/price-context-v1/inputs/observations/GCF_000018145.1.json --rlc-suggester --suggestions-out /scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/GCF_000018145.1.suggestions.tsv --reaction-graph /data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_reactions.tsv --reaction-ec-aliases /data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference/seed_Enzyme_Class_Reactions_Aliases_unique.tsv --gap-prior-ec-namespace-fix\"\n\tUser time (seconds): 16649.62\n\tSystem time (seconds): 497.19\n\tPercent of CPU this job got: 985%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 29:00.59\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 100737060\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 4229\n\tMinor (reclaiming a frame) page faults: 25707137\n\tVoluntary context switches: 4374404\n\tInvoluntary context switches: 58940\n\tSwaps: 0\n\tFile system inputs: 514464\n\tFile system outputs: 15348896\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+   "returncode": 0,
+   "seconds": 1740.6,
+   "stages": [
+    {
+     "ec_claims_checkable": 14317000,
+     "ec_claims_not_checkable": 6575520,
+     "ec_to_go_mapping_available": true,
+     "elapsed_seconds": 15.057012527,
+     "mapped_ec_count": 4822,
+     "metabolic_gap_context_available": true,
+     "metabolic_gap_records": 62,
+     "name": "reference_preparation",
+     "organism_taxon": "NCBITaxon_398580",
+     "status": "executed",
+     "taxon_consistency_state": "taxon not in hierarchy: constraints not applied",
+     "taxon_in_hierarchy": false,
+     "taxon_not_in_hierarchy_count": 1
+    },
+    {
+     "name": "cohort_context",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "elapsed_seconds": 1498.768224385,
+     "gap_prior_context_mode": "none",
+     "gap_prior_context_window_bp": 10000,
+     "gap_prior_ec_namespace_fix": true,
+     "input_candidates": 0,
+     "name": "evidence_integration",
+     "output_candidates": 20892520,
+     "status": "executed",
+     "suggestions": 0
+    },
+    {
+     "name": "dark_matter",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "elapsed_seconds": 70.443262555,
+     "input_candidates": 20892520,
+     "name": "reaction_context",
+     "output_candidates": 20892520,
+     "status": "executed",
+     "suggestions": 0
+    },
+    {
+     "name": "cross_genome",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "symbolic_enforcement",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "metabolic_refinement",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "agent_completion",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "metabolic_experiments",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "community_metabolism",
+     "reason": "disabled",
+     "status": "skipped"
+    },
+    {
+     "name": "learned_integration",
+     "reason": "learned stage not requested: scores are the legacy heuristic ones (evidence combiner and hand-set priors); no trained model produced them",
+     "status": "skipped"
+    },
+    {
+     "name": "feature_export",
+     "reason": "disabled",
+     "status": "skipped"
+    }
+   ],
+   "wall_seconds": 1740.59
+  }
+ },
+ "cell": {
+  "assembly": "GCF_000018145.1",
+  "claims": 20892520,
+  "index": 95,
+  "matrix_rows": 4120,
+  "part": "/data/hohndor/gspa-v3/price-full-matrix-v2/parts/graphec/GCF_000018145.1",
+  "predictor": "graphec",
+  "publication_sha256": "b66ef23835fe01dd2229d054aef70a95cd1e571b6922b749d87e84ac9fd8f6db"
+ },
+ "feature_export": false,
+ "finished": "2026-11-05T00:36:09+0300",
+ "heap": "96g",
+ "host": "nid00471",
+ "index": 95,
+ "pairs": {
+  "pair-off-on": {
+   "calls_a_by_type": {
+    "EC": 1081,
+    "GO": 0
+   },
+   "calls_b_by_type": {
+    "EC": 1094,
+    "GO": 0
+   },
+   "changed_proteins": 12,
+   "changed_rows": 13,
+   "changed_rows_by_type": {
+    "EC": 13,
+    "GO": 0
+   },
+   "ec_functions": 5071,
+   "gained_calls_by_type": {
+    "EC": 13,
+    "GO": 0
+   },
+   "identical": false,
+   "labelled_rows": 15213,
+   "lost_calls_by_type": {
+    "EC": 0,
+    "GO": 0
+   },
+   "path_a": "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/off/GCF_000018145.1.integrated.tsv",
+   "path_b": "/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/context-95/on/GCF_000018145.1.integrated.tsv",
+   "rows": 20892520,
+   "rows_by_type": {
+    "EC": 20892520,
+    "GO": 0
+   },
+   "schema": "gspa.gapfix-regression-pair/1",
+   "score_down_by_type": {
+    "EC": 0,
+    "GO": 0
+   },
+   "score_up_by_type": {
+    "EC": 13,
+    "GO": 0
+   },
+   "sha256_a": "212fd20f3d1d8012c1c67a46858aa68f6c2c5684e24253571783bfcea9e526b8",
+   "sha256_b": "83c60adc8fd66bf5acda1144cd6de7f283223800676a931158b634a2ff6ddfe5"
+  }
+ },
+ "release_identical": {
+  "off": true
+ },
+ "schema": "gspa.gapfix-regression-cell/1",
+ "source": "context",
+ "started": "2026-11-04T23:49:50+0300",
+ "status": "complete"
+}

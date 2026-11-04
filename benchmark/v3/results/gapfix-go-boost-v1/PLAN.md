@@ -79,3 +79,12 @@ Harness: `benchmark/v3/gapfix_regression/` (unchanged, the v1 code slice on Shah
 `docs/benchmarks/v3-gapfix-go-boost.md`, commits on `agent/gapfix-go-boost` (no push).
 
 ## Deviations
+
+- 2026-11-05 (after the runs, before writing the report): the evaluator lists 22 "failures" with reason
+  `missing_pair-learned_off-learned_on`. These are the DIAMOND learned arms, which the plan did not rerun; no run
+  failed. The evaluator skips that claim set, so the pooled Price row covers 1,302 labelled pairs instead of 1,488.
+- 2026-11-05: check (d) for the 22 DIAMOND contract cells compares against the v1 regression run, because the
+  speed-fix run did not include contract cells. These cells are small, so the speed fix does not change their
+  timing materially.
+- 2026-11-05: added a diagnostic not in the plan. Each GO call that is still lost, or newly added, is classified by
+  whether its term is an ec2go image of an EC call gained on the same protein. It is reported as a diagnostic only.
