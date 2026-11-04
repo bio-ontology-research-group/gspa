@@ -1,5 +1,6 @@
 package gspa.integration.prior
 
+import groovy.transform.PackageScope
 import gspa.integration.IntegrationState
 import gspa.integration.MetabolicGap
 import gspa.integration.Prior
@@ -25,6 +26,9 @@ class GapFillingPrior implements Prior {
 
     private static final Logger log = LoggerFactory.getLogger(GapFillingPrior)
 
+    private static final String EC_TYPE = AnnotationType.EC.name()
+    private static final String GO_TYPE = AnnotationType.GO.name()
+
     /** Per-match boost magnitude (log-odds). Learned by the benchmark. */
     double alphaGap = 1.5d
 
@@ -42,8 +46,11 @@ class GapFillingPrior implements Prior {
      */
     boolean ecNamespaceFix = false
 
-    private String matchId(String type, String functionId) {
-        (ecNamespaceFix && type == AnnotationType.EC.name()) ? functionId.replaceFirst(/^EC:/, '') : functionId
+    @PackageScope
+    String matchId(String type, String functionId) {
+        (ecNamespaceFix && type == EC_TYPE && functionId != null && functionId.startsWith('EC:'))
+            ? functionId.substring(3)
+            : functionId
     }
 
     private static final Set<String> GENERIC_CATALYTIC_ROOTS = [
@@ -77,7 +84,7 @@ class GapFillingPrior implements Prior {
             for (String fkey : state.posteriorLogOdds.keySet()) {
                 String[] parts = IntegrationState.splitFunctionKey(fkey)
                 if (parts == null) continue
-                if (parts[1] != AnnotationType.EC.name() && parts[1] != AnnotationType.GO.name()) continue
+                if (parts[1] != EC_TYPE && parts[1] != GO_TYPE) continue
                 double likeProb = state.getLikelihoodProbability(fkey)
                 if (likeProb >= 0.18d && likeProb <= IntegrationState.MAP_THRESHOLD) {
                     candsByFunc[matchId(parts[1], parts[2])] << new AbstractMap.SimpleImmutableEntry<>(fkey, likeProb)
@@ -92,7 +99,7 @@ class GapFillingPrior implements Prior {
             Set<String> gapMatchFuncs = new LinkedHashSet<>()
             if (gap.ecNumber) {
                 for (String rawEc : gap.ecNumber.split('[/,;\\s]+')) {
-                    String ec = matchId(AnnotationType.EC.name(), rawEc.trim())
+                    String ec = matchId(EC_TYPE, rawEc.trim())
                     if (!ec) continue
                     updateMax(ec, mag)
                     gapMatchFuncs << ec
@@ -194,7 +201,7 @@ class GapFillingPrior implements Prior {
         if (parts == null) return 0.0d
         String type = parts[1]
         String funcId = parts[2]
-        if (type != AnnotationType.EC.name() && type != AnnotationType.GO.name()) return 0.0d
+        if (type != EC_TYPE && type != GO_TYPE) return 0.0d
         return boostByFunctionId.getOrDefault(matchId(type, funcId), 0.0d)
     }
 

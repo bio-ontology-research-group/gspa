@@ -233,4 +233,24 @@ class GapFillingPriorSpec extends Specification {
         Math.abs(priorOn.logOddsBoost('p1', 'p1|EC|EC:3.2.2.3', stateOn) -
             Math.max(1.15d * 1.5d, 0.14d - stateOn.getLikelihoodLogOdds('p1|EC|EC:3.2.2.3'))) < 1e-12
     }
+
+    def "(k) matchId strips at most one leading EC: prefix for EC type only when ecNamespaceFix is on"() {
+        given:
+        def priorOff = new GapFillingPrior(ecNamespaceFix: false)
+        def priorOn = new GapFillingPrior(ecNamespaceFix: true)
+
+        expect:
+        priorOff.matchId(type, funcId) == expectedOff
+        priorOn.matchId(type, funcId) == expectedOn
+
+        where:
+        type | funcId          || expectedOff     | expectedOn
+        'EC' | 'EC:1.2.3.4'    || 'EC:1.2.3.4'    | '1.2.3.4'
+        'EC' | '1.2.3.4'       || '1.2.3.4'       | '1.2.3.4'
+        'EC' | 'EC:EC:1.1.1.1' || 'EC:EC:1.1.1.1' | 'EC:1.1.1.1'
+        'EC' | 'ec:1.1.1.1'    || 'ec:1.1.1.1'    | 'ec:1.1.1.1'
+        'EC' | ''              || ''              | ''
+        'GO' | 'GO:0004396'    || 'GO:0004396'    | 'GO:0004396'
+        'GO' | 'EC:1.2.3.4'    || 'EC:1.2.3.4'    | 'EC:1.2.3.4'
+    }
 }

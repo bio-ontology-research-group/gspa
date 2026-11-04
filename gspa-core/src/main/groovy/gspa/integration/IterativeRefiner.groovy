@@ -1,5 +1,7 @@
 package gspa.integration
 
+import groovy.transform.CompileStatic
+import groovy.transform.PackageScope
 import gspa.model.Annotation
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
@@ -26,6 +28,7 @@ import org.slf4j.LoggerFactory
  * likelihood pass — the Phase 7.1/7.2 behaviour — and returns immediately
  * after the first iteration.</p>
  */
+@CompileStatic
 class IterativeRefiner {
 
     private static final Logger log = LoggerFactory.getLogger(IterativeRefiner)
@@ -45,7 +48,7 @@ class IterativeRefiner {
      * Refine a set of claims into posterior annotations.
      */
     IntegratedAnnotationSet refine(List<EvidenceClaim> claims, IntegrationState state) {
-        Map<String, List<EvidenceClaim>> byKey = ClaimExtractor.groupByFunctionKey(claims.findAll { it.hasFunctionalScore() })
+        Map<String, List<EvidenceClaim>> byKey = ClaimExtractor.groupByFunctionKey(claims.findAll { EvidenceClaim it -> it.hasFunctionalScore() })
         log.info("Refining ${claims.size()} claims across ${byKey.size()} (protein, function) groups (maxIter=${maxIter}, damping=${damping})")
 
         // Precompute likelihood contribution and supporting claim count per group — invariant across iterations.
@@ -55,7 +58,7 @@ class IterativeRefiner {
             likelihood[entry.key] = combiner.combineLikelihood(entry.value)
             // Repeated homolog/domain hits from one predictor are correlated
             // observations, not additional independent channels for rescue.
-            counts[entry.key] = entry.value.collect { [it.source, it.evidenceType] }.toSet().size()
+            counts[entry.key] = entry.value.collect { EvidenceClaim it -> [it.source, it.evidenceType] }.toSet().size()
         }
 
         // Seed posteriors from likelihood alone.
@@ -67,7 +70,8 @@ class IterativeRefiner {
         int iterationsRun = 0
         double prevDelta = Double.POSITIVE_INFINITY
         int consecutiveIncreases = 0
-        Map<String, Double> lastStableSnapshot = new LinkedHashMap<>(posteriorLogOdds)
+        // Safe to alias without copying: posteriorLogOdds is never mutated in place (each iteration builds a fresh newLogOdds).
+        Map<String, Double> lastStableSnapshot = posteriorLogOdds
 
         // Always run at least one iteration with priors, since the seed
         // above is likelihood-only. If there are no priors, the loop
@@ -127,7 +131,8 @@ class IterativeRefiner {
                 }
             } else {
                 consecutiveIncreases = 0
-                lastStableSnapshot = new LinkedHashMap<>(posteriorLogOdds)
+                // Safe to alias without copying: posteriorLogOdds is replaced wholesale each iteration, never mutated in place.
+                lastStableSnapshot = posteriorLogOdds
             }
             prevDelta = delta
         }
@@ -197,19 +202,27 @@ class IterativeRefiner {
         double clamped = Math.min(combiner.lMax, Math.max(combiner.lMin, logOdds))
         if (state != null && state.pinnedFloors != null) {
             Double floor = state.pinnedFloors[functionKey]
-            if (floor != null && floor > clamped) return Math.min(combiner.lMax, floor)
+            if (floor != null && floor > clamped) return Math.min(combiner.lMax, (double) floor)
         }
         clamped
     }
 
-    private static double meanAbsDelta(Map<String, Double> a, Map<String, Double> b) {
+    @PackageScope
+    static double meanAbsDelta(Map<String, Double> a, Map<String, Double> b) {
         if (a.isEmpty() && b.isEmpty()) return 0.0d
-        Set<String> keys = new LinkedHashSet<>()
-        keys.addAll(a.keySet())
-        keys.addAll(b.keySet())
         double sum = 0.0d
         int changedCount = 0
-        for (String k : keys) {
+        for (String k : a.keySet()) {
+            double pA = sigmoid(a.getOrDefault(k, 0.0d))
+            double pB = sigmoid(b.getOrDefault(k, 0.0d))
+            double diff = Math.abs(pA - pB)
+            if (diff > 1e-9d) {
+                sum += diff
+                changedCount++
+            }
+        }
+        for (String k : b.keySet()) {
+            if (a.containsKey(k)) continue
             double pA = sigmoid(a.getOrDefault(k, 0.0d))
             double pB = sigmoid(b.getOrDefault(k, 0.0d))
             double diff = Math.abs(pA - pB)

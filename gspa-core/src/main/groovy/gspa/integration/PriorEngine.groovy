@@ -1,5 +1,7 @@
 package gspa.integration
 
+import groovy.transform.CompileStatic
+
 /**
  * Computes per-claim prior contributions to the posterior log-odds.
  *
@@ -8,6 +10,7 @@ package gspa.integration
  * {@code CoherencePrior}, {@code ConsistencyPrior}, {@code GapFillingPrior},
  * {@code GenomicContextPrior}.</p>
  */
+@CompileStatic
 class PriorEngine {
 
     List<Prior> priors = []

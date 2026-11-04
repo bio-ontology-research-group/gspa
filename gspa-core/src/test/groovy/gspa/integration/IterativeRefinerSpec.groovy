@@ -200,4 +200,302 @@ class IterativeRefinerSpec extends Specification {
         ann.value == 'GO:0006412'
         ann.goAspect == 'BP'
     }
+
+    // --- Reference copy of the pre-optimization dynamic-Groovy algorithm ---
+
+    private static double referenceClip(EvidenceCombiner combiner, double logOdds, String functionKey, IntegrationState state) {
+        double clamped = Math.min(combiner.lMax, Math.max(combiner.lMin, logOdds))
+        if (state != null && state.pinnedFloors != null) {
+            Double floor = state.pinnedFloors[functionKey]
+            if (floor != null && floor > clamped) return Math.min(combiner.lMax, floor)
+        }
+        clamped
+    }
+
+    private static double referenceMeanAbsDelta(Map<String, Double> a, Map<String, Double> b) {
+        if (a.isEmpty() && b.isEmpty()) return 0.0d
+        Set<String> keys = new LinkedHashSet<>()
+        keys.addAll(a.keySet())
+        keys.addAll(b.keySet())
+        double sum = 0.0d
+        int changedCount = 0
+        for (String k : keys) {
+            double pA = referenceSigmoid(a.getOrDefault(k, 0.0d))
+            double pB = referenceSigmoid(b.getOrDefault(k, 0.0d))
+            double diff = Math.abs(pA - pB)
+            if (diff > 1e-9d) {
+                sum += diff
+                changedCount++
+            }
+        }
+        changedCount == 0 ? 0.0d : (sum / changedCount)
+    }
+
+    private static double referenceSigmoid(double x) {
+        if (x >= 500.0) return 1.0d
+        if (x <= -500.0) return 0.0d
+        1.0d / (1.0d + Math.exp(-x))
+    }
+
+    private static IntegratedAnnotationSet referenceRefine(
+            EvidenceCombiner combiner,
+            PriorEngine priorEngine,
+            int maxIter,
+            double epsilon,
+            double damping,
+            List<EvidenceClaim> claims,
+            IntegrationState state) {
+        Map<String, List<EvidenceClaim>> byKey = ClaimExtractor.groupByFunctionKey(claims.findAll { it.hasFunctionalScore() })
+
+        Map<String, Double> likelihood = new LinkedHashMap<>()
+        Map<String, Integer> counts = new LinkedHashMap<>()
+        for (Map.Entry<String, List<EvidenceClaim>> entry : byKey.entrySet()) {
+            likelihood[entry.key] = combiner.combineLikelihood(entry.value)
+            counts[entry.key] = entry.value.collect { [it.source, it.evidenceType] }.toSet().size()
+        }
+
+        Map<String, Double> posteriorLogOdds = new LinkedHashMap<>(likelihood)
+        state.likelihoodLogOdds = new LinkedHashMap<>(likelihood)
+        state.claimCounts = counts
+        state.updatePosteriors(posteriorLogOdds)
+
+        int iterationsRun = 0
+        double prevDelta = Double.POSITIVE_INFINITY
+        int consecutiveIncreases = 0
+        Map<String, Double> lastStableSnapshot = new LinkedHashMap<>(posteriorLogOdds)
+
+        int maxIterations = priorEngine.isEmpty() ? 1 : maxIter
+
+        for (int iter = 0; iter < maxIterations; iter++) {
+            if (state.specificityAdjustedKeys != null) state.specificityAdjustedKeys.clear()
+            priorEngine.beginIteration(state)
+
+            Map<String, Double> newLogOdds = new LinkedHashMap<>()
+            for (Map.Entry<String, List<EvidenceClaim>> entry : byKey.entrySet()) {
+                String key = entry.key
+                double lLik = likelihood[key]
+                double lPri = priorEngine.totalBoost(entry.value.first().proteinId, key, state)
+                if (lPri > 0.0d && lLik < 0.0d) {
+                    lPri = Math.min(lPri, 0.12d - lLik)
+                }
+                double lNew = referenceClip(combiner, lLik + lPri, key, state)
+
+                double lOld = posteriorLogOdds.getOrDefault(key, lLik)
+                double lDamped = (1.0d - damping) * lOld + damping * lNew
+                Double floor = state.pinnedFloors != null ? state.pinnedFloors[key] : null
+                if (floor != null && lDamped < floor) {
+                    lDamped = Math.min(combiner.lMax, (double) floor)
+                }
+                newLogOdds[key] = lDamped
+            }
+
+            double delta = referenceMeanAbsDelta(newLogOdds, posteriorLogOdds)
+
+            posteriorLogOdds = newLogOdds
+            state.updatePosteriors(posteriorLogOdds)
+            iterationsRun = iter + 1
+
+            if (delta < epsilon) {
+                break
+            }
+
+            if (delta > prevDelta) {
+                consecutiveIncreases++
+                if (consecutiveIncreases >= 2) {
+                    posteriorLogOdds = lastStableSnapshot
+                    state.updatePosteriors(posteriorLogOdds)
+                    break
+                }
+            } else {
+                consecutiveIncreases = 0
+                lastStableSnapshot = new LinkedHashMap<>(posteriorLogOdds)
+            }
+            prevDelta = delta
+        }
+
+        IntegratedAnnotationSet out = new IntegratedAnnotationSet()
+        for (Map.Entry<String, List<EvidenceClaim>> entry : byKey.entrySet()) {
+            String key = entry.key
+            List<EvidenceClaim> group = entry.value
+            double lLik = likelihood[key]
+            double lFinal = posteriorLogOdds[key]
+            double pFinal = referenceSigmoid(lFinal)
+
+            Map<String, Double> priorContribs =
+                priorEngine.isEmpty()
+                    ? Collections.<String, Double>emptyMap()
+                    : priorEngine.perPriorBoost(group.first().proteinId, key, state)
+
+            ClaimProvenance prov = new ClaimProvenance(
+                functionKey: key,
+                proteinId: group.first().proteinId,
+                supportingClaims: new ArrayList<EvidenceClaim>(group),
+                priorContributions: priorContribs,
+                likelihoodLogOdds: lLik,
+                finalLogOdds: lFinal,
+                finalProbability: pFinal,
+                convergenceIter: iterationsRun,
+            )
+
+            gspa.model.Annotation ann = new gspa.model.Annotation(
+                type: group.first().functionType,
+                value: group.first().functionId,
+                score: pFinal,
+                source: 'integrated',
+                evidence: 'IEA',
+                goAspect: group.first().goAspect,
+                evidenceType: group.first().evidenceType,
+            )
+            out.put(prov, ann)
+        }
+        out
+    }
+
+    static class RefPrior1 implements Prior {
+        @Override String name() { 'p_boost_1' }
+        @Override Set<String> inputs() { Collections.emptySet() }
+        @Override double logOddsBoost(String pid, String key, IntegrationState s) {
+            pid in ['p1', 'p3', 'p5'] ? 0.65d : 0.15d
+        }
+    }
+
+    static class RefPrior2 implements Prior {
+        @Override String name() { 'p_penal_2' }
+        @Override Set<String> inputs() { Collections.emptySet() }
+        @Override double logOddsBoost(String pid, String key, IntegrationState s) {
+            key.endsWith('GO:0002') ? -0.85d : 0.0d
+        }
+    }
+
+    static class RefPrior3 implements Prior {
+        double cachedMean = 0.0d
+        @Override String name() { 'p_state_3' }
+        @Override Set<String> inputs() { Collections.emptySet() }
+        @Override void beginIteration(IntegrationState s) {
+            double total = 0.0d
+            for (Double v : s.posteriorLogOdds.values()) total += v
+            cachedMean = s.posteriorLogOdds.isEmpty() ? 0.0d : (total / s.posteriorLogOdds.size())
+        }
+        @Override double logOddsBoost(String pid, String key, IntegrationState s) {
+            0.25d * cachedMean
+        }
+    }
+
+    static class RefPrior4 implements Prior {
+        @Override String name() { 'p_boost_4' }
+        @Override Set<String> inputs() { Collections.emptySet() }
+        @Override double logOddsBoost(String pid, String key, IntegrationState s) {
+            s.get(key) > 0.0d ? 0.45d : -0.20d
+        }
+    }
+
+    static class RefPrior5 implements Prior {
+        @Override String name() { 'p_penal_5' }
+        @Override Set<String> inputs() { Collections.emptySet() }
+        @Override double logOddsBoost(String pid, String key, IntegrationState s) {
+            pid == 'p4' ? -1.10d : 0.05d
+        }
+    }
+
+    static class RefPrior6 implements Prior {
+        @Override String name() { 'p_mixed_6' }
+        @Override Set<String> inputs() { Collections.emptySet() }
+        @Override double logOddsBoost(String pid, String key, IntegrationState s) {
+            (key.hashCode() & 1) == 0 ? 0.30d : -0.35d
+        }
+    }
+
+    static class RefPrior7 implements Prior {
+        int iter = 0
+        @Override String name() { 'p_iter_7' }
+        @Override Set<String> inputs() { Collections.emptySet() }
+        @Override void beginIteration(IntegrationState s) { iter++ }
+        @Override double logOddsBoost(String pid, String key, IntegrationState s) {
+            0.10d * iter
+        }
+    }
+
+    private static void registerSevenPriors(PriorEngine engine) {
+        engine.register(new RefPrior1(), 1.0d)
+        engine.register(new RefPrior2(), 1.25d)
+        engine.register(new RefPrior3(), 0.8d)
+        engine.register(new RefPrior4(), 0.9d)
+        engine.register(new RefPrior5(), 1.1d)
+        engine.register(new RefPrior6(), 0.7d)
+        engine.register(new RefPrior7(), 0.5d)
+    }
+
+    def "multi-iteration refine with 7 priors and pinned floor is bit-identical to reference old algorithm"() {
+        given:
+        def reliability = new EnumMap<EvidenceType, Double>(EvidenceType)
+        EvidenceType.values().each { reliability[it] = 1.0d }
+
+        def combinerActual = new EvidenceCombiner(reliability)
+        def refiner = new IterativeRefiner(combinerActual)
+        refiner.maxIter = 6
+        refiner.epsilon = 1e-6d
+        refiner.damping = 0.5d
+        registerSevenPriors(refiner.priorEngine)
+
+        def combinerRef = new EvidenceCombiner(reliability)
+        def refPriorEngine = new PriorEngine()
+        registerSevenPriors(refPriorEngine)
+
+        def claims = [
+            claim('p1', 'GO:0001', 'diamond',  EvidenceType.SEQUENCE_SIMILARITY, 0.75d),
+            claim('p1', 'GO:0001', 'foldseek', EvidenceType.STRUCTURE_SIMILARITY, 0.55d),
+            claim('p1', 'GO:0002', 'pfam',     EvidenceType.SEQUENCE_DOMAIN, 0.65d),
+            claim('p2', 'GO:0001', 'diamond',  EvidenceType.SEQUENCE_SIMILARITY, 0.35d),
+            claim('p2', 'GO:0002', 'diamond',  EvidenceType.SEQUENCE_SIMILARITY, 0.82d),
+            claim('p3', 'GO:0003', 'eggnog',   EvidenceType.ORTHOLOGY, 0.42d),
+            claim('p3', 'GO:0003', 'diamond',  EvidenceType.SEQUENCE_SIMILARITY, 0.40d),
+            claim('p4', 'GO:0004', 'dark_matter', EvidenceType.DARK_MATTER, 0.15d),
+            claim('p5', 'GO:0005', 'pfam',     EvidenceType.SEQUENCE_DOMAIN, 0.90d),
+        ]
+
+        def pinnedKey = new ClaimKey(proteinId: 'p4', functionType: AnnotationType.GO, functionId: 'GO:0004')
+        def stateActual = new IntegrationState(new Genome(id: 'test'))
+        stateActual.setPinnedFloor(pinnedKey, 2.75d)
+
+        def stateRef = new IntegrationState(new Genome(id: 'test'))
+        stateRef.setPinnedFloor(pinnedKey, 2.75d)
+
+        when:
+        def actual = refiner.refine(claims, stateActual)
+        def expected = referenceRefine(combinerRef, refPriorEngine, 6, 1e-6d, 0.5d, claims, stateRef)
+
+        then:
+        stateActual.posteriorLogOdds.keySet().toList() == stateRef.posteriorLogOdds.keySet().toList()
+        for (String k : stateRef.posteriorLogOdds.keySet()) {
+            assert stateActual.posteriorLogOdds[k] == stateRef.posteriorLogOdds[k]
+        }
+        actual.provenance.keySet().toList() == expected.provenance.keySet().toList()
+        for (String k : expected.provenance.keySet()) {
+            ClaimProvenance pa = actual.provenance[k]
+            ClaimProvenance pe = expected.provenance[k]
+            assert pa.convergenceIter == pe.convergenceIter
+            assert pa.convergenceIter > 1
+            assert pa.likelihoodLogOdds == pe.likelihoodLogOdds
+            assert pa.finalLogOdds == pe.finalLogOdds
+            assert pa.finalProbability == pe.finalProbability
+            assert pa.priorContributions.keySet().toList() == pe.priorContributions.keySet().toList()
+            for (String pk : pe.priorContributions.keySet()) {
+                assert pa.priorContributions[pk] == pe.priorContributions[pk]
+            }
+        }
+        actual.provenance['p4|GO|GO:0004'].finalLogOdds >= 2.75d
+    }
+
+    def "meanAbsDelta matches reference LinkedHashSet union on identical, overlapping, and disjoint key sets"() {
+        expect:
+        IterativeRefiner.meanAbsDelta(a, b) == referenceMeanAbsDelta(a, b)
+
+        where:
+        a | b
+        [:] as LinkedHashMap<String, Double> | [:] as LinkedHashMap<String, Double>
+        [k1: 0.5d, k2: -1.2d, k3: 2.3d] as LinkedHashMap<String, Double> | [k1: 0.5d, k2: -1.2d, k3: 2.3d] as LinkedHashMap<String, Double>
+        [k1: 0.5d, k2: -1.2d, k3: 2.3d, k4: 0.1d] as LinkedHashMap<String, Double> | [k2: -0.4d, k3: 1.9d, k5: -2.0d, k6: 0.8d] as LinkedHashMap<String, Double>
+        [a1: -3.0d, a2: 0.0d, a3: 4.5d] as LinkedHashMap<String, Double> | [b1: 1.1d, b2: -0.7d, b3: 2.2d] as LinkedHashMap<String, Double>
+        [k1: 0.0d, k2: 1.0d] as LinkedHashMap<String, Double> | [k2: 1.0d + 1e-12d, k3: 0.0d, k4: -0.5d] as LinkedHashMap<String, Double>
+    }
 }
