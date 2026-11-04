@@ -63,6 +63,9 @@ class GenomicContextPrior implements Prior {
     boolean operonEcGapOnly = false
     String operonEcAnchorControl = 'none'
     long operonEcControlSeed = 20261104L
+    String operonEcCompetition = 'none'
+    double operonEcCompetitionMargin = 1.0d
+    double operonEcRelativeDelta = 0.1d
     OperonEcSupport operonEcSupport = null
     private OperonEcSupport internalEcSupport = null
 
@@ -258,6 +261,9 @@ class GenomicContextPrior implements Prior {
                 internalEcSupport.gapOnly = operonEcGapOnly
                 internalEcSupport.anchorControl = operonEcAnchorControl
                 internalEcSupport.controlSeed = operonEcControlSeed
+                internalEcSupport.competition = operonEcCompetition
+                internalEcSupport.competitionMargin = operonEcCompetitionMargin
+                internalEcSupport.relativeDelta = operonEcRelativeDelta
                 support = internalEcSupport
             }
             Map<String, Double> ecBoosts = support.boostsFor(state, alphaGapCtx)

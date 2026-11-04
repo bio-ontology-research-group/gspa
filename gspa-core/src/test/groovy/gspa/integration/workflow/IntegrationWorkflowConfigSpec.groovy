@@ -61,6 +61,12 @@ class IntegrationWorkflowConfigSpec extends Specification {
         'operon ec gap bp < 0'   | [operonEcOperonGapBp: -1]                       | '--operon-ec-operon-gap-bp'
         'operon ec weight < 0'   | [operonEcWeight: -0.1d]                         | '--operon-ec-weight'
         'unknown operon ec ctrl' | [operonEcAnchorControl: 'shuffled']             | 'operon-ec-anchor-control'
+        'unknown operon ec comp' | [operonEcCompetition: 'invalid']                | 'operon-ec-competition'
+        'operon ec margin < 0'   | [operonEcCompetitionMargin: -0.1d]              | '--operon-ec-competition-margin'
+        'operon ec margin NaN'   | [operonEcCompetitionMargin: Double.NaN]         | '--operon-ec-competition-margin'
+        'operon ec delta <= 0'   | [operonEcRelativeDelta: 0.0d]                   | '--operon-ec-relative-delta'
+        'operon ec delta < 0'    | [operonEcRelativeDelta: -0.1d]                  | '--operon-ec-relative-delta'
+        'operon ec delta Inf'    | [operonEcRelativeDelta: Double.POSITIVE_INFINITY] | '--operon-ec-relative-delta'
     }
 
     def 'operon EC prior configuration defaults and valid window/control/bound values pass validation'() {
@@ -77,21 +83,31 @@ class IntegrationWorkflowConfigSpec extends Specification {
         !cfg.operonEcGapOnly
         cfg.operonEcAnchorControl == 'none'
         cfg.operonEcControlSeed == 20261104L
+        cfg.operonEcCompetition == 'none'
+        cfg.operonEcCompetitionMargin == 1.0d
+        cfg.operonEcRelativeDelta == 0.1d
 
-        when: 'valid window modes, control modes, and zero boundary for gap-bp and weight'
+        when: 'valid window modes, control modes, competition modes, Infinity margin, and zero boundary for gap-bp and weight'
         ['operon', 'genes', 'bp'].each { String w ->
             ['none', 'random'].each { String ctrl ->
-                new IntegrationWorkflowConfig(
-                    operonEcPrior: true,
-                    operonEcWindow: w,
-                    operonEcWindowGenes: 1,
-                    operonEcWindowBp: 1,
-                    operonEcOperonGapBp: 0,
-                    operonEcWeight: 0.0d,
-                    operonEcGapOnly: true,
-                    operonEcAnchorControl: ctrl,
-                    operonEcControlSeed: 42L
-                ).validate()
+                ['none', 'exclusive', 'relative'].each { String comp ->
+                    [0.0d, 1.0d, Double.POSITIVE_INFINITY].each { double margin ->
+                        new IntegrationWorkflowConfig(
+                            operonEcPrior: true,
+                            operonEcWindow: w,
+                            operonEcWindowGenes: 1,
+                            operonEcWindowBp: 1,
+                            operonEcOperonGapBp: 0,
+                            operonEcWeight: 0.0d,
+                            operonEcGapOnly: true,
+                            operonEcAnchorControl: ctrl,
+                            operonEcControlSeed: 42L,
+                            operonEcCompetition: comp,
+                            operonEcCompetitionMargin: margin,
+                            operonEcRelativeDelta: 0.05d
+                        ).validate()
+                    }
+                }
             }
         }
 

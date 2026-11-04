@@ -470,7 +470,7 @@ class IntegrationWorkflow {
                 operonEcSupport.boostsFor(state, alphaGapCtxVal)
             }
             Map<String, Object> rep = operonEcSupport.lastReport
-            audit.note('evidence_integration', [
+            Map<String, Object> ecNote = new LinkedHashMap<String, Object>([
                 operon_ec_prior          : true,
                 operon_ec_status         : rep.status,
                 window                   : rep.window,
@@ -489,6 +489,12 @@ class IntegrationWorkflow {
                 n_anchor_genes           : rep.n_anchor_genes,
                 n_boosted_keys           : rep.n_boosted_keys,
             ])
+            if (rep.containsKey('competition')) {
+                ecNote.put('competition', rep.competition)
+                ecNote.put('competition_margin', rep.competition_margin)
+                ecNote.put('relative_delta', rep.relative_delta)
+            }
+            audit.note('evidence_integration', ecNote)
         }
         println "  Produced ${integrated.annotations.size()} integrated annotations"
 
@@ -842,7 +848,10 @@ class IntegrationWorkflow {
                 alphaGapCtx: alphaGapCtxVal,
                 gapOnly: c.operonEcGapOnly,
                 anchorControl: (c.operonEcAnchorControl ?: 'none').trim().toLowerCase(Locale.ROOT),
-                controlSeed: c.operonEcControlSeed
+                controlSeed: c.operonEcControlSeed,
+                competition: (c.operonEcCompetition ?: 'none').trim().toLowerCase(Locale.ROOT),
+                competitionMargin: c.operonEcCompetitionMargin,
+                relativeDelta: c.operonEcRelativeDelta
             )
         }
         if ('genomic_context' in enabled) {

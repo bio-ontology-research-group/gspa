@@ -192,4 +192,74 @@ class OperonEcPriorIdentitySpec extends Specification {
         report.n_boosted_keys == 1
         report.boosted[0].boost == 1.25d
     }
+
+    def 'competition modes: none is byte-identical to flag alone; exclusive with flag off is byte-identical to default; exclusive with flag on writes competition report keys'() {
+        given:
+        def files = fx.genome('g1')
+        File outDefaultOff = new File(dir, 'default-off.integrated.tsv')
+        File outExclOff = new File(dir, 'excl-off.integrated.tsv')
+        File outPriorAlone = new File(dir, 'prior-alone.integrated.tsv')
+        File outPriorNone = new File(dir, 'prior-none.integrated.tsv')
+        File outPriorExcl = new File(dir, 'prior-excl.integrated.tsv')
+
+        List<String> commonArgs = [
+            '--claims', files.claims.path,
+            '--genome-id', 'g1',
+            '--lite',
+            '--ec2go', ec2goFile.path,
+            '--modules', modulesFile.path,
+            '--genome-layout', files.layout.path,
+        ]
+
+        when:
+        int cDefaultOff = execute(commonArgs + ['--out', outDefaultOff.path])
+        int cExclOff = execute(commonArgs + ['--out', outExclOff.path, '--operon-ec-competition', 'exclusive'])
+        int cPriorAlone = execute(commonArgs + ['--out', outPriorAlone.path, '--operon-ec-prior'])
+        int cPriorNone = execute(commonArgs + ['--out', outPriorNone.path, '--operon-ec-prior', '--operon-ec-competition', 'none'])
+        int cPriorExcl = execute(commonArgs + [
+            '--out', outPriorExcl.path,
+            '--operon-ec-prior',
+            '--operon-ec-competition', 'exclusive',
+            '--operon-ec-competition-margin', 'Infinity',
+        ])
+
+        then: 'without --operon-ec-prior, passing --operon-ec-competition exclusive leaves output byte-identical to default run'
+        cDefaultOff == 0
+        cExclOff == 0
+        outDefaultOff.bytes == outExclOff.bytes
+        normalizedLedger(outDefaultOff) == normalizedLedger(outExclOff)
+        !new File(outExclOff.path + '.operon-ec-prior.json').exists()
+
+        and: 'with --operon-ec-prior --operon-ec-competition none, integrated TSV and operon-ec report are byte-identical to --operon-ec-prior alone'
+        cPriorAlone == 0
+        cPriorNone == 0
+        outPriorAlone.bytes == outPriorNone.bytes
+        new File(outPriorAlone.path + '.operon-ec-prior.json').bytes ==
+            new File(outPriorNone.path + '.operon-ec-prior.json').bytes
+        normalizedLedger(outPriorAlone) == normalizedLedger(outPriorNone)
+
+        and: 'with exclusive on, the run succeeds and the report and ledger carry the new keys'
+        cPriorExcl == 0
+        File exclReportFile = new File(outPriorExcl.path + '.operon-ec-prior.json')
+        exclReportFile.isFile()
+        Map exclReport = mapper.readValue(exclReportFile, Map)
+        exclReport.status == 'ok'
+        exclReport.competition == 'exclusive'
+        exclReport.competition_margin == 'Infinity'
+        exclReport.relative_delta == 0.1d
+        exclReport.n_anchored_keys == 1
+        exclReport.n_blocked_protein_rival == 0
+        exclReport.n_blocked_gene_rival == 0
+        exclReport.n_blocked == 0
+        exclReport.n_relative_zero == 0
+        exclReport.n_boosted_keys == 1
+        exclReport.boosted[0].boost == 1.0d
+        exclReport.boosted[0].boost_full == 1.0d
+
+        Map exclLedger = normalizedLedger(outPriorExcl)
+        Map evStage = (exclLedger.stages as List<Map>).find { it.name == 'evidence_integration' }
+        evStage.competition == 'exclusive'
+        evStage.competition_margin == 'Infinity'
+        evStage.relative_delta == 0.1d
+    }
 }

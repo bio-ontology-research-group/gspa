@@ -20,6 +20,7 @@ class OperonEcSupport {
     static final String SCHEMA = 'gspa.operon-ec-prior/1'
     static final Set<String> VALID_WINDOWS = ['operon', 'genes', 'bp'].asImmutable()
     static final Set<String> VALID_CONTROLS = ['none', 'random'].asImmutable()
+    static final Set<String> VALID_COMPETITION = ['none', 'exclusive', 'relative'].asImmutable()
 
     String window = 'operon'
     int windowGenes = 3
@@ -31,6 +32,31 @@ class OperonEcSupport {
     boolean gapOnly = false
     String anchorControl = 'none'
     long controlSeed = 20261104L
+    String competition = 'none'
+    double competitionMargin = 1.0d
+    double relativeDelta = 0.1d
+
+    private static class EcKeyInfo {
+        final String fkey
+        final String protein
+        final String rawEc
+        final String normEc
+        final double score
+        final boolean isGap
+        boolean anchored = false
+        boolean v1Eligible = false
+        Set<String> sharedModules = null
+        List<Map<String, String>> matchingAnchors = null
+
+        EcKeyInfo(String fkey, String protein, String rawEc, String normEc, double score, boolean isGap) {
+            this.fkey = fkey
+            this.protein = protein
+            this.rawEc = rawEc
+            this.normEc = normEc
+            this.score = score
+            this.isGap = isGap
+        }
+    }
 
     Map<String, Object> lastReport = null
 
@@ -266,11 +292,21 @@ class OperonEcSupport {
         double effectiveAlphaGapCtx = alphaGapCtxOverride != null ? alphaGapCtxOverride.doubleValue() : this.alphaGapCtx
         String normWindow = (window ?: 'operon').trim().toLowerCase(Locale.ROOT)
         String normControl = (anchorControl ?: 'none').trim().toLowerCase(Locale.ROOT)
+        String normCompetition = (competition ?: 'none').trim().toLowerCase(Locale.ROOT)
         if (!VALID_WINDOWS.contains(normWindow)) {
             throw new IllegalArgumentException("Unknown operon-ec-window '${window}'. Choose: ${VALID_WINDOWS.join(', ')}")
         }
         if (!VALID_CONTROLS.contains(normControl)) {
             throw new IllegalArgumentException("Unknown operon-ec-anchor-control '${anchorControl}'. Choose: ${VALID_CONTROLS.join(', ')}")
+        }
+        if (!VALID_COMPETITION.contains(normCompetition)) {
+            throw new IllegalArgumentException("Unknown operon-ec-competition '${competition}'. Choose: ${VALID_COMPETITION.join(', ')}")
+        }
+        if (Double.isNaN(competitionMargin) || competitionMargin < 0.0d) {
+            throw new IllegalArgumentException("--operon-ec-competition-margin must be >= 0 and not NaN")
+        }
+        if (!Double.isFinite(relativeDelta) || relativeDelta <= 0.0d) {
+            throw new IllegalArgumentException("--operon-ec-relative-delta must be finite and > 0")
         }
 
         List<Object> runKey = [
@@ -293,7 +329,10 @@ class OperonEcSupport {
             effectiveAlphaGapCtx,
             gapOnly,
             normControl,
-            controlSeed
+            controlSeed,
+            normCompetition,
+            competitionMargin,
+            relativeDelta
         ]
         if (cachedBoosts != null && cachedReport != null && cachedRunKey == runKey) {
             lastReport = cachedReport
@@ -302,6 +341,7 @@ class OperonEcSupport {
 
         Map<String, Set<String>> ecMods = ecToModules(state)
         Set<String> gapEcs = extractGapEcs(state)
+        Object marginReportVal = Double.isInfinite(competitionMargin) ? 'Infinity' : Double.valueOf(competitionMargin)
 
         if (state?.genomeLayout == null) {
             Map<String, Object> rep = new LinkedHashMap<String, Object>([
@@ -322,8 +362,18 @@ class OperonEcSupport {
                 n_gap_ecs                : gapEcs.size(),
                 n_anchor_genes           : 0,
                 n_boosted_keys           : 0,
-                boosted                  : new ArrayList<Map<String, Object>>(),
             ])
+            if (normCompetition != 'none') {
+                rep.put('competition', normCompetition)
+                rep.put('competition_margin', marginReportVal)
+                rep.put('relative_delta', relativeDelta)
+                rep.put('n_anchored_keys', 0)
+                rep.put('n_blocked_protein_rival', 0)
+                rep.put('n_blocked_gene_rival', 0)
+                rep.put('n_blocked', 0)
+                rep.put('n_relative_zero', 0)
+            }
+            rep.put('boosted', new ArrayList<Map<String, Object>>())
             cachedRunKey = runKey
             cachedBoosts = Collections.emptyMap()
             cachedReport = rep
@@ -396,62 +446,221 @@ class OperonEcSupport {
         // Boost EC keys
         Map<String, Double> boosts = new LinkedHashMap<>()
         List<Map<String, Object>> boostedRecords = new ArrayList<>()
+        int nAnchoredKeys = 0
+        int nBlockedProteinRival = 0
+        int nBlockedGeneRival = 0
+        int nBlocked = 0
+        int nRelativeZero = 0
 
-        for (String fkey : allFunctionKeys) {
-            String[] parts = IntegrationState.splitFunctionKey(fkey)
-            if (parts == null || parts[1] != 'EC') continue
-            String g = parts[0]
-            if (!layout.byProtein.containsKey(g)) continue
-            String e = normalizeEc(parts[2])
-            if (e == null) continue
-            Set<String> eModules = ecMods.get(e)
-            if (eModules == null || eModules.isEmpty()) continue
-            boolean isGap = gapEcs.contains(e)
-            if (gapOnly && !isGap) continue
+        if (normCompetition == 'none') {
+            for (String fkey : allFunctionKeys) {
+                String[] parts = IntegrationState.splitFunctionKey(fkey)
+                if (parts == null || parts[1] != 'EC') continue
+                String g = parts[0]
+                if (!layout.byProtein.containsKey(g)) continue
+                String e = normalizeEc(parts[2])
+                if (e == null) continue
+                Set<String> eModules = ecMods.get(e)
+                if (eModules == null || eModules.isEmpty()) continue
+                boolean isGap = gapEcs.contains(e)
+                if (gapOnly && !isGap) continue
 
-            Set<String> effN = effectiveNeighbourhoods.get(g)
-            if (effN == null || effN.isEmpty()) continue
+                Set<String> effN = effectiveNeighbourhoods.get(g)
+                if (effN == null || effN.isEmpty()) continue
 
-            Set<String> sharedModules = new TreeSet<>()
-            List<Map<String, String>> matchingAnchors = new ArrayList<>()
-            for (String h : effN) {
-                if (h == g) continue
-                Set<String> hEcs = anchorEcsByProtein.get(h)
-                if (hEcs == null || hEcs.isEmpty()) continue
-                for (String ePrime : hEcs) {
-                    Set<String> hModules = ecMods.get(ePrime)
-                    if (hModules == null || hModules.isEmpty()) continue
-                    boolean shares = false
-                    for (String m : eModules) {
-                        if (hModules.contains(m)) {
-                            sharedModules.add(m)
-                            shares = true
+                Set<String> sharedModules = new TreeSet<>()
+                List<Map<String, String>> matchingAnchors = new ArrayList<>()
+                for (String h : effN) {
+                    if (h == g) continue
+                    Set<String> hEcs = anchorEcsByProtein.get(h)
+                    if (hEcs == null || hEcs.isEmpty()) continue
+                    for (String ePrime : hEcs) {
+                        Set<String> hModules = ecMods.get(ePrime)
+                        if (hModules == null || hModules.isEmpty()) continue
+                        boolean shares = false
+                        for (String m : eModules) {
+                            if (hModules.contains(m)) {
+                                sharedModules.add(m)
+                                shares = true
+                            }
+                        }
+                        if (shares) {
+                            matchingAnchors << [protein: h, ec: ePrime]
                         }
                     }
-                    if (shares) {
-                        matchingAnchors << [protein: h, ec: ePrime]
+                }
+
+                if (!matchingAnchors.isEmpty()) {
+                    double bVal = Math.max(0.0d, Math.max(0.0d, weight) * (isGap ? Math.max(0.0d, effectiveAlphaGapCtx) : 1.0d))
+                    boosts.merge(fkey, bVal, { a, b -> Math.max(a as double, b as double) })
+                    matchingAnchors.sort { Map<String, String> a, Map<String, String> b ->
+                        int c = a.protein <=> b.protein
+                        c != 0 ? c : (a.ec <=> b.ec)
                     }
+                    List<Map<String, String>> topAnchors = matchingAnchors
+                        .unique(false) { Map<String, String> m -> "${m.protein}\t${m.ec}".toString() }
+                        .take(5)
+                    boostedRecords << ([
+                        protein: g,
+                        ec     : e,
+                        boost  : bVal,
+                        gap    : isGap,
+                        modules: new ArrayList<String>(sharedModules),
+                        anchors: topAnchors,
+                    ] as Map<String, Object>)
+                }
+            }
+        } else {
+            List<EcKeyInfo> allEcInfos = new ArrayList<>()
+            Map<String, List<EcKeyInfo>> ecInfosByProtein = new LinkedHashMap<>()
+            Map<String, List<EcKeyInfo>> ecInfosByNormEc = new LinkedHashMap<>()
+
+            for (String fkey : allFunctionKeys) {
+                String[] parts = IntegrationState.splitFunctionKey(fkey)
+                if (parts == null || parts[1] != 'EC') continue
+                String g = parts[0]
+                String rawEc = parts[2]
+                String normEc = normalizeEc(rawEc)
+                double score = state.getLikelihoodLogOdds(fkey)
+                boolean isGap = normEc != null && gapEcs.contains(normEc)
+                EcKeyInfo info = new EcKeyInfo(fkey, g, rawEc, normEc, score, isGap)
+                allEcInfos << info
+                ecInfosByProtein.computeIfAbsent(g, { new ArrayList<EcKeyInfo>() }) << info
+                if (normEc != null) {
+                    ecInfosByNormEc.computeIfAbsent(normEc, { new ArrayList<EcKeyInfo>() }) << info
                 }
             }
 
-            if (!matchingAnchors.isEmpty()) {
-                double bVal = Math.max(0.0d, Math.max(0.0d, weight) * (isGap ? Math.max(0.0d, effectiveAlphaGapCtx) : 1.0d))
-                boosts.merge(fkey, bVal, { a, b -> Math.max(a as double, b as double) })
-                matchingAnchors.sort { Map<String, String> a, Map<String, String> b ->
+            // Evaluate anchored(k) and v1-eligible(k) for all EC keys (anchored ignores gapOnly)
+            for (EcKeyInfo info : allEcInfos) {
+                if (!layout.byProtein.containsKey(info.protein) || info.normEc == null) continue
+                Set<String> eModules = ecMods.get(info.normEc)
+                if (eModules == null || eModules.isEmpty()) continue
+                Set<String> effN = effectiveNeighbourhoods.get(info.protein)
+                if (effN == null || effN.isEmpty()) continue
+
+                Set<String> sharedModules = new TreeSet<>()
+                List<Map<String, String>> matchingAnchors = new ArrayList<>()
+                for (String h : effN) {
+                    if (h == info.protein) continue
+                    Set<String> hEcs = anchorEcsByProtein.get(h)
+                    if (hEcs == null || hEcs.isEmpty()) continue
+                    for (String ePrime : hEcs) {
+                        Set<String> hModules = ecMods.get(ePrime)
+                        if (hModules == null || hModules.isEmpty()) continue
+                        boolean shares = false
+                        for (String m : eModules) {
+                            if (hModules.contains(m)) {
+                                sharedModules.add(m)
+                                shares = true
+                            }
+                        }
+                        if (shares) {
+                            matchingAnchors << [protein: h, ec: ePrime]
+                        }
+                    }
+                }
+                if (!matchingAnchors.isEmpty()) {
+                    info.anchored = true
+                    info.v1Eligible = !gapOnly || info.isGap
+                    info.sharedModules = sharedModules
+                    info.matchingAnchors = matchingAnchors
+                }
+            }
+
+            // Compute exclusive-eligible set X and blocked counts
+            Set<String> exclusiveEligibleKeys = new LinkedHashSet<>()
+            List<EcKeyInfo> exclusiveEligibleInfos = new ArrayList<>()
+            for (EcKeyInfo info : allEcInfos) {
+                if (!info.v1Eligible) continue
+                nAnchoredKeys++
+                boolean blockedByProt = false
+                for (EcKeyInfo r : (ecInfosByProtein.get(info.protein) ?: Collections.<EcKeyInfo>emptyList())) {
+                    if (r.fkey == info.fkey) continue
+                    boolean diffEc = (info.normEc != null) ? (r.normEc != info.normEc) : (r.rawEc != info.rawEc)
+                    if (!diffEc) continue
+                    if (r.anchored && (Double.isInfinite(competitionMargin) || Math.abs(r.score - info.score) <= competitionMargin)) {
+                        blockedByProt = true
+                        break
+                    }
+                }
+                boolean blockedByGene = false
+                if (info.normEc != null) {
+                    for (EcKeyInfo r : (ecInfosByNormEc.get(info.normEc) ?: Collections.<EcKeyInfo>emptyList())) {
+                        if (r.protein == info.protein) continue
+                        if (r.anchored && (Double.isInfinite(competitionMargin) || Math.abs(r.score - info.score) <= competitionMargin)) {
+                            blockedByGene = true
+                            break
+                        }
+                    }
+                }
+                if (blockedByProt) nBlockedProteinRival++
+                if (blockedByGene) nBlockedGeneRival++
+                if (blockedByProt || blockedByGene) {
+                    nBlocked++
+                } else {
+                    exclusiveEligibleKeys.add(info.fkey)
+                    exclusiveEligibleInfos.add(info)
+                }
+            }
+
+            // Compute boosts for exclusive-eligible keys X
+            for (EcKeyInfo info : exclusiveEligibleInfos) {
+                double wVal = Math.max(0.0d, Math.max(0.0d, weight) * (info.isGap ? Math.max(0.0d, effectiveAlphaGapCtx) : 1.0d))
+                double bVal = wVal
+                Double maxRivalScore = null
+
+                if (normCompetition == 'relative') {
+                    for (EcKeyInfo r : (ecInfosByProtein.get(info.protein) ?: Collections.<EcKeyInfo>emptyList())) {
+                        if (r.fkey == info.fkey) continue
+                        boolean diffEc = (info.normEc != null) ? (r.normEc != info.normEc) : (r.rawEc != info.rawEc)
+                        if (!diffEc) continue
+                        if (exclusiveEligibleKeys.contains(r.fkey)) continue
+                        if (maxRivalScore == null || r.score > maxRivalScore.doubleValue()) {
+                            maxRivalScore = Double.valueOf(r.score)
+                        }
+                    }
+                    if (info.normEc != null) {
+                        for (EcKeyInfo r : (ecInfosByNormEc.get(info.normEc) ?: Collections.<EcKeyInfo>emptyList())) {
+                            if (r.protein == info.protein) continue
+                            if (exclusiveEligibleKeys.contains(r.fkey)) continue
+                            if (maxRivalScore == null || r.score > maxRivalScore.doubleValue()) {
+                                maxRivalScore = Double.valueOf(r.score)
+                            }
+                        }
+                    }
+                    if (maxRivalScore == null || maxRivalScore.doubleValue() < info.score) {
+                        bVal = 0.0d
+                    } else {
+                        bVal = Math.min(wVal, maxRivalScore.doubleValue() - info.score + relativeDelta)
+                        if (bVal <= 0.0d) bVal = 0.0d
+                    }
+                    if (bVal <= 0.0d) {
+                        nRelativeZero++
+                        continue
+                    }
+                }
+
+                boosts.merge(info.fkey, bVal, { a, b -> Math.max(a as double, b as double) })
+                info.matchingAnchors.sort { Map<String, String> a, Map<String, String> b ->
                     int c = a.protein <=> b.protein
                     c != 0 ? c : (a.ec <=> b.ec)
                 }
-                List<Map<String, String>> topAnchors = matchingAnchors
+                List<Map<String, String>> topAnchors = info.matchingAnchors
                     .unique(false) { Map<String, String> m -> "${m.protein}\t${m.ec}".toString() }
                     .take(5)
-                boostedRecords << ([
-                    protein: g,
-                    ec     : e,
-                    boost  : bVal,
-                    gap    : isGap,
-                    modules: new ArrayList<String>(sharedModules),
-                    anchors: topAnchors,
-                ] as Map<String, Object>)
+                Map<String, Object> rec = new LinkedHashMap<String, Object>()
+                rec.put('protein', info.protein)
+                rec.put('ec', info.normEc)
+                rec.put('boost', bVal)
+                rec.put('boost_full', wVal)
+                if (normCompetition == 'relative') {
+                    rec.put('rival_score', maxRivalScore)
+                }
+                rec.put('gap', info.isGap)
+                rec.put('modules', new ArrayList<String>(info.sharedModules))
+                rec.put('anchors', topAnchors)
+                boostedRecords << rec
             }
         }
 
@@ -478,8 +687,18 @@ class OperonEcSupport {
             n_gap_ecs                : gapEcs.size(),
             n_anchor_genes           : nAnchorGenes,
             n_boosted_keys           : boosts.size(),
-            boosted                  : boostedRecords,
         ])
+        if (normCompetition != 'none') {
+            rep.put('competition', normCompetition)
+            rep.put('competition_margin', marginReportVal)
+            rep.put('relative_delta', relativeDelta)
+            rep.put('n_anchored_keys', nAnchoredKeys)
+            rep.put('n_blocked_protein_rival', nBlockedProteinRival)
+            rep.put('n_blocked_gene_rival', nBlockedGeneRival)
+            rep.put('n_blocked', nBlocked)
+            rep.put('n_relative_zero', nRelativeZero)
+        }
+        rep.put('boosted', boostedRecords)
 
         cachedRunKey = runKey
         cachedBoosts = boosts

@@ -351,6 +351,18 @@ class IntegrateCommand implements Runnable {
             description = 'RNG seed for --operon-ec-anchor-control random (default 20261104; default off, which is today\'s behaviour).')
     long operonEcControlSeed = 20261104L
 
+    @Option(names = ['--operon-ec-competition'],
+            description = 'Competition mode for --operon-ec-prior (none|exclusive|relative; default none; default off, which is today\'s behaviour).')
+    String operonEcCompetition = 'none'
+
+    @Option(names = ['--operon-ec-competition-margin'],
+            description = 'Log-odds competition margin for --operon-ec-competition (default 1.0; default off, which is today\'s behaviour).')
+    double operonEcCompetitionMargin = 1.0d
+
+    @Option(names = ['--operon-ec-relative-delta'],
+            description = 'Log-odds step above the best unboosted rival for --operon-ec-competition relative (default 0.1; default off, which is today\'s behaviour).')
+    double operonEcRelativeDelta = 0.1d
+
     // --- Phase 12 M2 cross-genome LR flags ---
 
     @Option(names = ['--rxn-locus-catalog'],
