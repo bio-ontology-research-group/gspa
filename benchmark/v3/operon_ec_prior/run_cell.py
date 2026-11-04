@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Run (genome, claim set, arm) tasks of the operon EC prior benchmark and retain what the evaluator needs.
 
-Plan: benchmark/v3/results/operon-ec-prior-v1/PLAN.md. Nothing here reads a truth label's correctness; the
-registry is used only to decide which proteins' and ECs' scores to keep.
+Plans: benchmark/v3/results/operon-ec-prior-v1/PLAN.md (round 1) and
+benchmark/v3/results/operon-ec-prior-v2/PLAN.md (round 2, competition-aware boost). Nothing here reads a truth
+label's correctness; the registry is used only to decide which proteins' and ECs' scores to keep.
 
 Arms (all on the 3.1.0-dev engine of branch agent/operon-ec-prior, unmasked pathway observations, default priors,
 gap-prior EC-namespace repair on):
   a                    baseline (EC branch off)
   noop                 EC branch on with weight 0
+  noopx / noopr        EC branch on with weight 0, competition exclusive / relative, margin 1.0 (round 2)
   b_<win>_<k>          EC branch on, window <win> in {op, g3, bp5k}, weight <k> in {0.5, 1.0, 1.5}
   bgap_<win>_<k>       as b, restricted to gap ECs (x alphaGapCtx)
   ashuf                baseline on the shuffled layout
   bshuf_<win>_<k>      b on the shuffled layout
   brand_<win>_<k>      b with anchors taken from a random unrelated neighbourhood (engine control mode)
+  <fam>_<win>_<k>_m<m> round-2 competition arms: fam in {x, r, xshuf, rshuf, xrand, rrand}, win in {op, g3, bp5k},
+                       k in {0.5, 1.0, 1.5}, m in {1, inf}
 
 Per task: one engine run; the integrated TSV is streamed once to retain labelled-protein EC scores, the top-3
 proteins of every labelled EC, call counts, and the difference to arm `a` (changed EC scores, new and lost calls
@@ -47,6 +51,7 @@ WINDOWS = {'op': ['--operon-ec-window', 'operon'],
            'bp5k': ['--operon-ec-window', 'bp', '--operon-ec-window-bp', '5000']}
 WEIGHTS = ('0.5', '1.0', '1.5')
 ARM_RE = re.compile(r'^(b|bgap|bshuf|brand)_(op|g3|bp5k)_(0\.5|1\.0|1\.5)$')
+ARM_V2_RE = re.compile(r'^(x|r|xshuf|rshuf|xrand|rrand)_(op|g3|bp5k)_(0\.5|1\.0|1\.5)_m(1|inf)$')
 
 
 def all_arms() -> list[str]:
@@ -58,6 +63,16 @@ def all_arms() -> list[str]:
     return arms
 
 
+def all_arms_v2() -> list[str]:
+    arms = ['a', 'ashuf', 'noop', 'noopx', 'noopr', 'b_bp5k_1.5', 'bshuf_bp5k_1.5', 'brand_bp5k_1.5']
+    for fam in ('x', 'r', 'xshuf', 'rshuf', 'xrand', 'rrand'):
+        for w in ('op', 'bp5k'):
+            for k in ('1.0', '1.5'):
+                for m in ('1', 'inf'):
+                    arms.append(f'{fam}_{w}_{k}_m{m}')
+    return arms
+
+
 def arm_flags(arm: str) -> tuple[list[str], bool]:
     """Engine flags beyond the baseline, and whether the shuffled layout is used."""
     if arm == 'a':
@@ -66,6 +81,22 @@ def arm_flags(arm: str) -> tuple[list[str], bool]:
         return [], True
     if arm == 'noop':
         return ['--operon-ec-prior', '--operon-ec-weight', '0'], False
+    if arm == 'noopx':
+        return ['--operon-ec-prior', '--operon-ec-weight', '0',
+                '--operon-ec-competition', 'exclusive', '--operon-ec-competition-margin', '1.0'], False
+    if arm == 'noopr':
+        return ['--operon-ec-prior', '--operon-ec-weight', '0',
+                '--operon-ec-competition', 'relative', '--operon-ec-competition-margin', '1.0'], False
+    m2 = ARM_V2_RE.match(arm)
+    if m2:
+        fam, w, k, mg = m2.groups()
+        comp = 'exclusive' if fam.startswith('x') else 'relative'
+        margin = '1.0' if mg == '1' else 'Infinity'
+        flags = ['--operon-ec-prior', *WINDOWS[w], '--operon-ec-weight', k,
+                 '--operon-ec-competition', comp, '--operon-ec-competition-margin', margin]
+        if fam.endswith('rand'):
+            flags += ['--operon-ec-anchor-control', 'random']
+        return flags, fam.endswith('shuf')
     m = ARM_RE.match(arm)
     if not m:
         raise ValueError(f'unknown arm {arm}')
@@ -321,11 +352,14 @@ def main(argv=None) -> int:
 
     max_workers = max(1, args.mem_budget_g // args.alloc_small_g)
     fails = 0
+    a_tasks = [t for t in tasks if t['arm'] == 'a']
+    other_tasks = [t for t in tasks if t['arm'] != 'a']
     with cf.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        for res in ex.map(guarded, tasks):
-            print(json.dumps(res), flush=True)
-            if res['status'] not in ('ok', 'exists'):
-                fails += 1
+        for batch in (a_tasks, other_tasks):
+            for res in ex.map(guarded, batch):
+                print(json.dumps(res), flush=True)
+                if res['status'] not in ('ok', 'exists'):
+                    fails += 1
     print(f'done tasks={len(tasks)} failures={fails}', flush=True)
     return 1 if fails else 0
 
