@@ -8,6 +8,7 @@ import gspa.model.Genome
 import gspa.model.GenomeLayout
 import gspa.model.ProteinLocus
 import gspa.model.Strand
+import gspa.ontology.PathwayDatabase
 import gspa.ontology.ReactionGraph
 import spock.lang.Specification
 
@@ -252,5 +253,174 @@ class GapFillingPriorSpec extends Specification {
         'EC' | ''              || ''              | ''
         'GO' | 'GO:0004396'    || 'GO:0004396'    | 'GO:0004396'
         'GO' | 'EC:1.2.3.4'    || 'EC:1.2.3.4'    | 'EC:1.2.3.4'
+    }
+
+    private IntegrationState buildGoImageTestState(String gapEc = '1.1.1.1') {
+        def st = new IntegrationState(new Genome(id: 'g'))
+        st.metabolicGaps = [
+            new MetabolicGap(pathwayId: 'PWY-1', reactionId: 'RXN-1', ecNumber: gapEc, goTerm: null)
+        ]
+        st.ecToGoAlternatives = [
+            '1.1.1.1': ['GO:0000001', 'GO:0000002']
+        ]
+        Map<String, Double> likes = new LinkedHashMap<>([
+            'P1|EC|EC:1.1.1.1': logOdds(0.42d),
+            'P1|GO|GO:0000001': logOdds(0.10d),
+            'P2|GO|GO:0000001': logOdds(0.35d),
+        ])
+        st.likelihoodLogOdds = new LinkedHashMap<>(likes)
+        st.posteriorLogOdds = new LinkedHashMap<>(likes)
+        st.claimCounts = new LinkedHashMap<String, Integer>([
+            'P1|EC|EC:1.1.1.1': 2,
+            'P1|GO|GO:0000001': 1,
+            'P2|GO|GO:0000001': 2,
+        ])
+        st
+    }
+
+    def "(l) flag on: rescued EC candidate also boosts existing mapped GO rows of the same protein only"() {
+        given:
+        def state = buildGoImageTestState('1.1.1.1')
+        def prior = new GapFillingPrior(alphaGap: 1.5d, ecNamespaceFix: true)
+        double loEc = state.getLikelihoodLogOdds('P1|EC|EC:1.1.1.1')
+        double loGo = state.getLikelihoodLogOdds('P1|GO|GO:0000001')
+        double expectedEc = Math.max(1.15d * 1.5d, 0.14d - loEc)
+        double expectedGo = Math.max(1.15d * 1.5d, 0.14d - loGo)
+
+        when:
+        prior.beginIteration(state)
+
+        then:
+        Math.abs(prior.logOddsBoost('P1', 'P1|EC|EC:1.1.1.1', state) - expectedEc) < 1e-12
+        Math.abs(prior.logOddsBoost('P1', 'P1|GO|GO:0000001', state) - expectedGo) < 1e-12
+        prior.logOddsBoost('P1', 'P1|GO|GO:0000002', state) == 0.0d
+        !state.posteriorLogOdds.containsKey('P1|GO|GO:0000002')
+        !prior.@targetedKeyBoosts.containsKey('P1|GO|GO:0000002')
+        prior.logOddsBoost('P2', 'P2|GO|GO:0000001', state) == 0.0d
+    }
+
+    def "(m) flag off, same state: GO rows get no boost from the GO-image rule"() {
+        given:
+        def stateBareGap = buildGoImageTestState('1.1.1.1')
+        def statePrefixedGap = buildGoImageTestState('EC:1.1.1.1')
+        def priorBareOff = new GapFillingPrior(alphaGap: 1.5d, ecNamespaceFix: false)
+        def priorPrefixedOff = new GapFillingPrior(alphaGap: 1.5d, ecNamespaceFix: false)
+        double expectedEcWhenPrefixed = Math.max(1.15d * 1.5d, 0.14d - logOdds(0.42d))
+
+        when:
+        priorBareOff.beginIteration(stateBareGap)
+        priorPrefixedOff.beginIteration(statePrefixedGap)
+
+        then: 'same bare-EC gap state with flag off: no targeted boosts at all'
+        priorBareOff.@targetedKeyBoosts.isEmpty()
+        priorBareOff.logOddsBoost('P1', 'P1|EC|EC:1.1.1.1', stateBareGap) == 0.0d
+        priorBareOff.logOddsBoost('P1', 'P1|GO|GO:0000001', stateBareGap) == 0.0d
+        priorBareOff.logOddsBoost('P1', 'P1|GO|GO:0000002', stateBareGap) == 0.0d
+        priorBareOff.logOddsBoost('P2', 'P2|GO|GO:0000001', stateBareGap) == 0.0d
+
+        and: 'even when the EC row is rescued under flag off (prefixed gap), GO image keys are not added'
+        priorPrefixedOff.@targetedKeyBoosts.keySet() == ['P1|EC|EC:1.1.1.1'] as Set
+        Math.abs(priorPrefixedOff.logOddsBoost('P1', 'P1|EC|EC:1.1.1.1', statePrefixedGap) - expectedEcWhenPrefixed) < 1e-12
+        priorPrefixedOff.logOddsBoost('P1', 'P1|GO|GO:0000001', statePrefixedGap) == 0.0d
+        priorPrefixedOff.logOddsBoost('P2', 'P2|GO|GO:0000001', statePrefixedGap) == 0.0d
+    }
+
+    def "(n) no double counting: GO row that is both a gap top candidate and the image of a rescued EC row gets the max, not the sum"() {
+        given:
+        def st = new IntegrationState(new Genome(id: 'g'))
+        st.ecToGoAlternatives = ['1.1.1.1': ['GO:0000001']]
+        st.metabolicGaps = [
+            new MetabolicGap(pathwayId: 'PWY-1', reactionId: 'RXN-GO', ecNumber: null, goTerm: 'GO:0000001', gapseqGuessed: goGuessed),
+            new MetabolicGap(pathwayId: 'PWY-2', reactionId: 'RXN-EC', ecNumber: '1.1.1.1', goTerm: null, gapseqGuessed: ecGuessed),
+        ]
+        Map<String, Double> likes = new LinkedHashMap<>([
+            'P1|EC|EC:1.1.1.1': logOdds(0.44d),
+            'P1|GO|GO:0000001': logOdds(0.42d),
+        ])
+        st.likelihoodLogOdds = new LinkedHashMap<>(likes)
+        st.posteriorLogOdds = new LinkedHashMap<>(likes)
+        st.claimCounts = new LinkedHashMap<String, Integer>([
+            'P1|EC|EC:1.1.1.1': 2,
+            'P1|GO|GO:0000001': 2,
+        ])
+        def prior = new GapFillingPrior(alphaGap: 2.0d, gapseqGuessedFactor: 0.5d, ecNamespaceFix: true)
+        double loGo = st.getLikelihoodLogOdds('P1|GO|GO:0000001')
+        double magGo = goGuessed ? 1.0d : 2.0d
+        double magEc = ecGuessed ? 1.0d : 2.0d
+        double bDirect = Math.max(1.15d * magGo, 0.14d - loGo)
+        double bImage = Math.max(1.15d * magEc, 0.14d - loGo)
+        double expected = Math.max(bDirect, bImage)
+
+        when:
+        prior.beginIteration(st)
+        double actual = prior.logOddsBoost('P1', 'P1|GO|GO:0000001', st)
+
+        then:
+        Math.abs(actual - expected) < 1e-12
+        actual < bDirect + bImage - 1e-6
+
+        where:
+        goGuessed | ecGuessed
+        true      | false
+        false     | true
+    }
+
+    def "(o) falls back to pathwayDatabase.ec2go when ecToGoAlternatives is null"() {
+        given:
+        def st = new IntegrationState(new Genome(id: 'g'))
+        st.ecToGoAlternatives = null
+        st.pathwayDatabase = new PathwayDatabase(ec2go: ['1.1.1.1': 'GO:0000001'])
+        st.metabolicGaps = [
+            new MetabolicGap(pathwayId: 'PWY-1', reactionId: 'RXN-1', ecNumber: '1.1.1.1', goTerm: null)
+        ]
+        Map<String, Double> likes = new LinkedHashMap<>([
+            'P1|EC|EC:1.1.1.1': logOdds(0.44d),
+            'P1|GO|GO:0000001': logOdds(0.30d),
+        ])
+        st.likelihoodLogOdds = new LinkedHashMap<>(likes)
+        st.posteriorLogOdds = new LinkedHashMap<>(likes)
+        st.claimCounts = new LinkedHashMap<String, Integer>([
+            'P1|EC|EC:1.1.1.1': 2,
+            'P1|GO|GO:0000001': 2,
+        ])
+        def prior = new GapFillingPrior(alphaGap: 1.5d, ecNamespaceFix: true)
+        double expectedGo = Math.max(1.15d * 1.5d, 0.14d - st.getLikelihoodLogOdds('P1|GO|GO:0000001'))
+
+        when:
+        prior.beginIteration(st)
+
+        then:
+        Math.abs(prior.logOddsBoost('P1', 'P1|GO|GO:0000001', st) - expectedGo) < 1e-12
+    }
+
+    def "(p) context-weighted branch scales the GO image boost by the same (0.5 + c(P)) factor"() {
+        given:
+        def st = buildGoImageTestState('1.1.1.1')
+        double cP1 = 0.75d
+        GapContextSupport stubSupport = new GapContextSupport() {
+            @Override
+            Map<String, Double> contextSupport(MetabolicGap gap,
+                                               Collection<String> candidateProteinIds,
+                                               IntegrationState state) {
+                ['P1': cP1]
+            }
+        }
+        def prior = new GapFillingPrior(
+            alphaGap: 1.5d,
+            ecNamespaceFix: true,
+            contextSupport: stubSupport
+        )
+        double factor = 0.5d + cP1
+        double expectedEc = Math.max(1.15d * 1.5d, 0.14d - st.getLikelihoodLogOdds('P1|EC|EC:1.1.1.1')) * factor
+        double expectedGo = Math.max(1.15d * 1.5d, 0.14d - st.getLikelihoodLogOdds('P1|GO|GO:0000001')) * factor
+
+        when:
+        prior.beginIteration(st)
+
+        then:
+        Math.abs(prior.logOddsBoost('P1', 'P1|EC|EC:1.1.1.1', st) - expectedEc) < 1e-12
+        Math.abs(prior.logOddsBoost('P1', 'P1|GO|GO:0000001', st) - expectedGo) < 1e-12
+        prior.logOddsBoost('P1', 'P1|GO|GO:0000002', st) == 0.0d
+        prior.logOddsBoost('P2', 'P2|GO|GO:0000001', st) == 0.0d
     }
 }

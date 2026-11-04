@@ -139,6 +139,7 @@ class GapFillingPrior implements Prior {
                         if (state.candidateRescueTier(fk, pVal) >= 1) {
                             double bVal = Math.max(1.15d * mag, 0.14d - state.getLikelihoodLogOdds(fk))
                             topBoosts[fk] = Math.max(topBoosts.getOrDefault(fk, 0.0d), bVal)
+                            if (ecNamespaceFix) boostGoImage(fk, mag, 1.0d, topBoosts, state)
                         }
                     } else {
                         Set<String> candidateProteinIds = new LinkedHashSet<>()
@@ -154,6 +155,7 @@ class GapFillingPrior implements Prior {
                             if (state.candidateRescueTier(fk, pVal) >= 1) {
                                 double bVal = Math.max(1.15d * mag, 0.14d - state.getLikelihoodLogOdds(fk))
                                 topBoosts[fk] = Math.max(topBoosts.getOrDefault(fk, 0.0d), bVal)
+                                if (ecNamespaceFix) boostGoImage(fk, mag, 1.0d, topBoosts, state)
                             }
                         } else {
                             cands.sort { a, b ->
@@ -172,9 +174,11 @@ class GapFillingPrior implements Prior {
                             double pVal = cands[0].value as double
                             if (state.candidateRescueTier(fk, pVal) >= 1) {
                                 String protein = IntegrationState.splitFunctionKey(fk)[0]
+                                double contextFactor = 0.5d + (c.getOrDefault(protein, 0.0d) as double)
                                 double bVal = Math.max(1.15d * mag, 0.14d - state.getLikelihoodLogOdds(fk)) *
-                                    (0.5d + (c.getOrDefault(protein, 0.0d) as double))
+                                    contextFactor
                                 topBoosts[fk] = Math.max(topBoosts.getOrDefault(fk, 0.0d), bVal)
+                                if (ecNamespaceFix) boostGoImage(fk, mag, contextFactor, topBoosts, state)
                             }
                         }
                     }
@@ -203,6 +207,31 @@ class GapFillingPrior implements Prior {
         String funcId = parts[2]
         if (type != EC_TYPE && type != GO_TYPE) return 0.0d
         return boostByFunctionId.getOrDefault(matchId(type, funcId), 0.0d)
+    }
+
+    private void boostGoImage(String fk, double mag, double contextFactor, Map<String, Double> topBoosts, IntegrationState state) {
+        String[] parts = IntegrationState.splitFunctionKey(fk)
+        if (parts == null || parts[1] != EC_TYPE) return
+        String rawEc = parts[2]
+        if (!rawEc) return
+        String bareEc = rawEc.startsWith('EC:') ? rawEc.substring(3) : rawEc
+        if (!bareEc) return
+        List<String> goTerms
+        if (state.ecToGoAlternatives != null) {
+            goTerms = state.ecToGoAlternatives.get(bareEc)
+        } else {
+            String singleGo = state.pathwayDatabase?.ec2go?.get(bareEc)
+            goTerms = singleGo != null ? Collections.singletonList(singleGo) : null
+        }
+        if (goTerms == null || goTerms.isEmpty()) return
+        String protein = parts[0]
+        for (String g : goTerms) {
+            if (!g) continue
+            String gk = IntegrationState.functionKey(protein, GO_TYPE, g)
+            if (!state.posteriorLogOdds.containsKey(gk)) continue
+            double bG = Math.max(1.15d * mag, 0.14d - state.getLikelihoodLogOdds(gk)) * contextFactor
+            topBoosts[gk] = Math.max(topBoosts.getOrDefault(gk, 0.0d), bG)
+        }
     }
 
     private void updateMax(String key, double value) {
