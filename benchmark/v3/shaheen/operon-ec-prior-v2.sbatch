@@ -13,6 +13,7 @@
 # MODE=tasks    run the "genome claim_set arm" lines of TASKS on this node (memory-packed), retaining per task.
 # MODE=repro    reproduction gate against V1_ROOT/cells on the shared arms (evaluate_v2.py --mode repro).
 # MODE=choose   parameter choice per variant (x, r) -> OUT_ROOT/evaluation-choice/parameter_choice_v2.json.
+# MODE=breakdown descriptive gene-rival breakdown (rival_breakdown.py; not part of the frozen decision).
 # MODE=heldout  held-out evaluation using OUT_ROOT/evaluation-choice/parameter_choice_v2.json -> OUT_ROOT/evaluation-heldout.
 set -euo pipefail
 REPO_ROOT=${REPO_ROOT:?REPO_ROOT (code slice) must be passed explicitly}
@@ -88,6 +89,12 @@ repro)
 choose)
   "${PY[@]}" "$CODE/evaluate_v2.py" --mode choose --cells "$OUT_ROOT/cells" --registry "$REGISTRY" \
      --out "$OUT_ROOT/evaluation-choice" | tee "$jobout/choose.log" || rc=$?
+  ;;
+breakdown)
+  # descriptive, added after freezing: gene-rival blocks by operon membership (rival_breakdown.py)
+  "${PY[@]}" "$CODE/rival_breakdown.py" --claim-sets "$CLAIM_SETS" --baseline-dir "$OUT_ROOT/baseline" \
+     --cells "$OUT_ROOT/cells" --modules "$REFERENCE/kegg_modules.tsv" --out "$OUT_ROOT/rival-breakdown" \
+     --workers "${BREAKDOWN_WORKERS:-48}" | tee "$jobout/breakdown.log" || rc=$?
   ;;
 heldout)
   "${PY[@]}" "$CODE/evaluate_v2.py" --mode heldout --cells "$OUT_ROOT/cells" --registry "$REGISTRY" \

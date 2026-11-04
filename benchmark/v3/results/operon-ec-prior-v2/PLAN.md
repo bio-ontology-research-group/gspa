@@ -144,4 +144,11 @@ FROZEN: 2026-11-04, engine commit f6ff6cc7 on branch agent/operon-ec-prior (jar 
 
 ## Deviations
 
-(none)
+- 2026-11-04 (after the full run was submitted, before any outcome was read; no rule changed). At the
+  coordinator's request a descriptive breakdown of gene-rival blocks was added: `rival_breakdown.py` (sbatch
+  MODE=breakdown) recomputes the exclusive-mode blocking test from the arm-a likelihoods and classes each block by
+  whether a blocking rival lies in the same operon as the candidate. It reads no label, is checked against the
+  engine's own block counts, and enters no decision.
+- 2026-11-04 (after all outcomes were read; no rule changed). Reproduction gate passed (1,032 / 1,032 cell x arm
+  hashes equal round 1, job 15807052). Choice (jobs 15807849): development all-zero again, so Price-148 chose
+  bp5k / 1.5 / margin infinity for both variants. Held-out evaluation run once (job 15807850).
