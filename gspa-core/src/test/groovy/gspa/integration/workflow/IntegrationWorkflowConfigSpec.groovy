@@ -55,6 +55,48 @@ class IntegrationWorkflowConfigSpec extends Specification {
         'beam width'             | [beamWidth: 0]                                  | '--beam-width'
         'unknown gap prior mode' | [gapPriorContextMode: 'invalid']                | 'gap-prior-context-mode'
         'gap prior window <= 0'  | [gapPriorContextWindowBp: 0]                    | '--gap-prior-context-window-bp'
+        'unknown operon ec win'  | [operonEcWindow: 'contig']                      | 'operon-ec-window'
+        'operon ec genes < 1'    | [operonEcWindowGenes: 0]                        | '--operon-ec-window-genes'
+        'operon ec bp < 1'       | [operonEcWindowBp: 0]                           | '--operon-ec-window-bp'
+        'operon ec gap bp < 0'   | [operonEcOperonGapBp: -1]                       | '--operon-ec-operon-gap-bp'
+        'operon ec weight < 0'   | [operonEcWeight: -0.1d]                         | '--operon-ec-weight'
+        'unknown operon ec ctrl' | [operonEcAnchorControl: 'shuffled']             | 'operon-ec-anchor-control'
+    }
+
+    def 'operon EC prior configuration defaults and valid window/control/bound values pass validation'() {
+        given:
+        def cfg = new IntegrationWorkflowConfig()
+
+        expect: 'defaults match specification'
+        !cfg.operonEcPrior
+        cfg.operonEcWindow == 'operon'
+        cfg.operonEcWindowGenes == 3
+        cfg.operonEcWindowBp == 5000
+        cfg.operonEcOperonGapBp == 300
+        cfg.operonEcWeight == 1.0d
+        !cfg.operonEcGapOnly
+        cfg.operonEcAnchorControl == 'none'
+        cfg.operonEcControlSeed == 20261104L
+
+        when: 'valid window modes, control modes, and zero boundary for gap-bp and weight'
+        ['operon', 'genes', 'bp'].each { String w ->
+            ['none', 'random'].each { String ctrl ->
+                new IntegrationWorkflowConfig(
+                    operonEcPrior: true,
+                    operonEcWindow: w,
+                    operonEcWindowGenes: 1,
+                    operonEcWindowBp: 1,
+                    operonEcOperonGapBp: 0,
+                    operonEcWeight: 0.0d,
+                    operonEcGapOnly: true,
+                    operonEcAnchorControl: ctrl,
+                    operonEcControlSeed: 42L
+                ).validate()
+            }
+        }
+
+        then:
+        noExceptionThrown()
     }
 
     def 'gap prior context mode validation checks required files and allows none without extra files'() {

@@ -12,6 +12,7 @@ user-visible deltas; for measured impact, follow the cross-references.
 
 - Context-weighted gap prior (`--gap-prior-context-mode`), off by default; `none` is byte-identical to 3.0.1.
 - `--gap-prior-ec-namespace-fix` (off by default): the gap-filling prior compares EC ids of gap records (bare) and integrated candidates (`EC:` prefixed) in one namespace; without it the targeted rescue never reaches an EC candidate (found 2026-11-02 on the masked-locus benchmark).
+- EC branch of the genomic-context prior (`--operon-ec-prior`), off by default: boosts existing EC candidates on a gene when a neighbouring gene (`operon`, `genes`, or `bp` window from `--genome-layout`) has a stage-1 EC call ($\ge 0.5$) in the same KEGG module, with optional metabolic-gap multiplication/filtering (`--operon-ec-gap-only`), seeded non-overlapping random-neighbourhood control (`--operon-ec-anchor-control random`), and `<out>.operon-ec-prior.json` audit output.
 
 ## Unreleased audit repairs
 

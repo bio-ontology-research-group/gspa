@@ -315,6 +315,42 @@ class IntegrateCommand implements Runnable {
             description = 'Compare EC ids of gap records and candidates without the EC: prefix in the gap-filling prior (3.1.0-dev repair; default off, which is today\'s behaviour).')
     boolean gapPriorEcNamespaceFix = false
 
+    @Option(names = ['--operon-ec-prior'],
+            description = 'Enable the EC branch of the genomic-context prior for KEGG module co-annotation in genomic neighbourhoods (default off, which is today\'s behaviour).')
+    boolean operonEcPrior = false
+
+    @Option(names = ['--operon-ec-window'],
+            description = 'Neighbourhood window mode for --operon-ec-prior (operon|genes|bp; default operon; default off, which is today\'s behaviour).')
+    String operonEcWindow = 'operon'
+
+    @Option(names = ['--operon-ec-window-genes'],
+            description = 'Number of genes on each side in contig order for --operon-ec-window genes (default 3; default off, which is today\'s behaviour).')
+    int operonEcWindowGenes = 3
+
+    @Option(names = ['--operon-ec-window-bp'],
+            description = 'Midpoint half-width in bp for --operon-ec-window bp (default 5000; default off, which is today\'s behaviour).')
+    int operonEcWindowBp = 5000
+
+    @Option(names = ['--operon-ec-operon-gap-bp'],
+            description = 'Maximum intergenic gap in bp for same-strand co-operonic runs in --operon-ec-window operon (default 300; default off, which is today\'s behaviour).')
+    int operonEcOperonGapBp = 300
+
+    @Option(names = ['--operon-ec-weight'],
+            description = 'Log-odds boost weight for --operon-ec-prior (default 1.0; default off, which is today\'s behaviour).')
+    double operonEcWeight = 1.0d
+
+    @Option(names = ['--operon-ec-gap-only'],
+            description = 'Boost only EC candidates matching a metabolic gap in --operon-ec-prior (default off, which is today\'s behaviour).')
+    boolean operonEcGapOnly = false
+
+    @Option(names = ['--operon-ec-anchor-control'],
+            description = 'Anchor control mode for --operon-ec-prior (none|random; default none; default off, which is today\'s behaviour).')
+    String operonEcAnchorControl = 'none'
+
+    @Option(names = ['--operon-ec-control-seed'],
+            description = 'RNG seed for --operon-ec-anchor-control random (default 20261104; default off, which is today\'s behaviour).')
+    long operonEcControlSeed = 20261104L
+
     // --- Phase 12 M2 cross-genome LR flags ---
 
     @Option(names = ['--rxn-locus-catalog'],

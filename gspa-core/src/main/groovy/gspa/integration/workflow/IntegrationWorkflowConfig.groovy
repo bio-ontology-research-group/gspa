@@ -24,6 +24,8 @@ class IntegrationWorkflowConfig {
     static final Set<String> ENFORCE_MODES = ['relax', 'remove', 'downrank', 'flag', 'minimal-flip'].asImmutable()
     static final Set<String> DARK_MATTER_MODES = ['separate', 'top-q', 'distributed'].asImmutable()
     static final Set<String> GAP_PRIOR_CONTEXT_MODES = ['none', 'universal', 'pathway', 'organism'].asImmutable()
+    static final Set<String> OPERON_EC_WINDOWS = ['operon', 'genes', 'bp'].asImmutable()
+    static final Set<String> OPERON_EC_ANCHOR_CONTROLS = ['none', 'random'].asImmutable()
     static final String DEFAULT_PRIORS = 'essentiality,coherence,consistency,anatomical,gap_filling,genomic_context'
     private static final ObjectMapper MAPPER = new ObjectMapper()
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, true)
@@ -99,6 +101,15 @@ class IntegrationWorkflowConfig {
     File gapPriorOrganismReactionsFile
     Integer gapPriorContextWindowBp = 10000
     boolean gapPriorEcNamespaceFix = false
+    boolean operonEcPrior = false
+    String operonEcWindow = 'operon'
+    int operonEcWindowGenes = 3
+    int operonEcWindowBp = 5000
+    int operonEcOperonGapBp = 300
+    double operonEcWeight = 1.0d
+    boolean operonEcGapOnly = false
+    String operonEcAnchorControl = 'none'
+    long operonEcControlSeed = 20261104L
     double cgLambda = 1.0d
     int cgMinSupport = 3
     boolean cgRequireCredible = true
@@ -249,6 +260,26 @@ class IntegrationWorkflowConfig {
         }
         if (gapPriorContextWindowBp == null || gapPriorContextWindowBp < 1) {
             throw new IllegalArgumentException("--gap-prior-context-window-bp must be >= 1")
+        }
+        String ecWin = (operonEcWindow ?: '').trim().toLowerCase(Locale.ROOT)
+        if (!OPERON_EC_WINDOWS.contains(ecWin)) {
+            throw new IllegalArgumentException("Unknown operon-ec-window '${operonEcWindow}'. Choose: ${OPERON_EC_WINDOWS.join(', ')}")
+        }
+        if (operonEcWindowGenes < 1) {
+            throw new IllegalArgumentException("--operon-ec-window-genes must be >= 1")
+        }
+        if (operonEcWindowBp < 1) {
+            throw new IllegalArgumentException("--operon-ec-window-bp must be >= 1")
+        }
+        if (operonEcOperonGapBp < 0) {
+            throw new IllegalArgumentException("--operon-ec-operon-gap-bp must be >= 0")
+        }
+        if (!Double.isFinite(operonEcWeight) || operonEcWeight < 0.0d) {
+            throw new IllegalArgumentException("--operon-ec-weight must be >= 0")
+        }
+        String ecCtrl = (operonEcAnchorControl ?: '').trim().toLowerCase(Locale.ROOT)
+        if (!OPERON_EC_ANCHOR_CONTROLS.contains(ecCtrl)) {
+            throw new IllegalArgumentException("Unknown operon-ec-anchor-control '${operonEcAnchorControl}'. Choose: ${OPERON_EC_ANCHOR_CONTROLS.join(', ')}")
         }
         // An explicitly named reference must exist: a missing file is an error, not an absent prior.
         Map<String, File> named = [goOwlFile: goOwlFile, essentialFunctionsFile: essentialFunctionsFile,
