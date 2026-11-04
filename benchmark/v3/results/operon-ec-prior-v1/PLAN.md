@@ -167,3 +167,9 @@ retention. Retained per task: `cells/<genome>/<claim_set>/<arm>.retained.json`.
 FROZEN: 2026-11-04, engine commit 6e9060ef on branch agent/operon-ec-prior (jar sha256 ed02312e…, `engine/jar.sha256`). Phase-2 arm runs were submitted (jobs 15802225–15802248) before freezing; none of their outputs is read before the SHA-256 of this file is recorded.
 
 ## Deviations
+
+- 2026-11-04 14:10 (after all outcomes were read; no rule changed). The development evaluation found 0 discordant
+  development loci under all nine settings, so the pre-registered fallback of section 6 chose the setting on the
+  seen Price-148 loci: window bp5k, weight 1.5 (`evaluation-development/parameter_choice.json`). The held-out
+  evaluation was run once, with C2 reported as descriptive (section 9). No arm, locus, rule or threshold was changed
+  after freezing. `PLAN.md` differs from `plan_frozen.md` only by this Deviations entry.
