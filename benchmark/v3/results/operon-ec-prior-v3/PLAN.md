@@ -109,4 +109,8 @@ FROZEN: 2026-11-04, engine commit f6ff6cc7 (jar sha256 94ec5a66…, `engine/jar.
 
 ## Deviations
 
-(none)
+- 2026-11-05 (after all outcomes were read; no rule changed). Selection (jobs 15812486–90, 343 runs, 0 failures)
+  chose margin infinity: every finite margin had a higher harm rate than infinity, and margin 4 equalled infinity
+  (tie, larger margin). Test runs (jobs 15812738–45, 630 runs, 0 failures). The submit helper started the test
+  evaluation (job 15812747) without waiting for the reproduction check (job 15812746); its output was read only after
+  the check had passed (777 cell x arm hashes equal round 2, 0 different).
