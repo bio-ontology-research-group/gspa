@@ -128,4 +128,73 @@ class GapPriorContextIdentitySpec extends Specification {
                 evStage.gap_prior_context_window_bp == 5000
         }
     }
+
+    private static Map evidenceStage(File outFile) {
+        Map ledger = new ObjectMapper().readValue(new File(outFile.path + '.stages.json'), Map)
+        (ledger.stages as List<Map>).find { it.name == 'evidence_integration' }
+    }
+
+    private static Map<String, String> scores(File out, String protein) {
+        Map<String, String> m = [:]
+        out.readLines().drop(1).each { String line ->
+            String[] f = line.split('\t', -1)
+            if (f[0] == protein) m[f[1] + '|' + f[2]] = line
+        }
+        m
+    }
+
+    def 'gap-prior repair is on by default; --no-gap-prior-ec-namespace-fix and the workflow key false give the release path'() {
+        given:
+        def files = fx.genome('g1')
+        // A sub-threshold GO image of the gap EC on the same protein as the EC candidate (p3, EC:2.2.2.2 at 0.4)
+        files.claims << mapper.writeValueAsString([
+            protein_id: 'p3', function_type: 'GO', function_id: 'GO:0002222',
+            source: 'diamond', evidence_type: 'SEQUENCE_SIMILARITY', raw_score: 0.3d, calibrated_prob: 0.3d
+        ]) + '\n'
+        File gaps = new File(dir, 'g1.gaps.jsonl')
+        gaps.text = '{"pathway_id":"P","reaction_id":"r2","ec_number":"2.2.2.2"}\n'
+        File ec2go = new File(dir, 'ec2go.tsv')
+        ec2go.text = 'EC:1.1.1.1\tGO:0001111\nEC:2.2.2.2\tGO:0002222\nEC:3.3.3.3\tGO:0003333\nEC:4.4.4.4\tGO:0004444\n'
+        File cfgOff = new File(dir, 'off.json')
+        cfgOff.text = '{"gapPriorEcNamespaceFix": false}'
+        File cfgOn = new File(dir, 'on.json')
+        cfgOn.text = '{"gapPriorEcNamespaceFix": true}'
+        List<String> common = ['--claims', files.claims.path, '--genome-id', 'g1', '--lite', '--gaps', gaps.path,
+                               '--ec2go', ec2go.path, '--reaction-graph', fx.reactions.path,
+                               '--reaction-ec-aliases', fx.aliases.path, '--genome-layout', files.layout.path]
+        File outDefault = new File(dir, 'default.tsv')
+        File outOn = new File(dir, 'on.tsv')
+        File outNo = new File(dir, 'no.tsv')
+        File outKeyOff = new File(dir, 'keyoff.tsv')
+        File outKeyOnCliNo = new File(dir, 'keyon-clino.tsv')
+
+        when:
+        int c1 = execute(common + ['--out', outDefault.path])
+        int c2 = execute(common + ['--out', outOn.path, '--gap-prior-ec-namespace-fix'])
+        int c3 = execute(common + ['--out', outNo.path, '--no-gap-prior-ec-namespace-fix'])
+        int c4 = execute(common + ['--out', outKeyOff.path, '--workflow-config', cfgOff.path])
+        int c5 = execute(common + ['--out', outKeyOnCliNo.path, '--workflow-config', cfgOn.path, '--no-gap-prior-ec-namespace-fix'])
+
+        then: 'default equals the explicit flag-on run'
+        [c1, c2, c3, c4, c5].every { it == 0 }
+        outDefault.bytes == outOn.bytes
+        normalizedLedger(outDefault) == normalizedLedger(outOn)
+        evidenceStage(outDefault).gap_prior_ec_namespace_fix == true
+
+        and: 'the off switch, from the command line or the workflow key, is the release path (no gap-prior note)'
+        outNo.bytes == outKeyOff.bytes
+        outNo.bytes == outKeyOnCliNo.bytes
+        !evidenceStage(outNo).containsKey('gap_prior_ec_namespace_fix')
+        !evidenceStage(outKeyOff).containsKey('gap_prior_ec_namespace_fix')
+
+        and: 'the repair changes this fixture: the EC candidate and its GO image score higher when on'
+        outDefault.bytes != outNo.bytes
+        scores(outDefault, 'p3') != scores(outNo, 'p3')
+    }
+
+    def 'IntegrateCommand and IntegrationWorkflowConfig both default the gap-prior repair to on'() {
+        expect:
+        new gspa.integration.workflow.IntegrationWorkflowConfig().gapPriorEcNamespaceFix
+        new IntegrateCommand().gapPriorEcNamespaceFix
+    }
 }

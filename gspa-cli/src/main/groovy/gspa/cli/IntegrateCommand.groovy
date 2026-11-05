@@ -311,9 +311,11 @@ class IntegrateCommand implements Runnable {
             description = 'Genomic window half-width in bp around candidates for the context-weighted gap prior (default 10000; default mode is none, which is today\'s behaviour).')
     Integer gapPriorContextWindowBp = 10000
 
-    @Option(names = ['--gap-prior-ec-namespace-fix'],
-            description = 'Compare EC ids of gap records and candidates without the EC: prefix in the gap-filling prior (3.1.0-dev repair; default off, which is today\'s behaviour).')
-    boolean gapPriorEcNamespaceFix = false
+    @Option(names = ['--gap-prior-ec-namespace-fix'], negatable = true, defaultValue = 'true', fallbackValue = 'true',
+            description = 'Gap-filling prior repair (default on since 3.1.0-dev): compare EC ids of gap records and candidates ' +
+                'without the EC: prefix, and when a rescued EC row is boosted also boost its ec2go GO image rows. ' +
+                '--no-gap-prior-ec-namespace-fix restores the 3.0.x release behaviour (byte-identical output).')
+    boolean gapPriorEcNamespaceFix = true
 
     // --- Phase 12 M2 cross-genome LR flags ---
 

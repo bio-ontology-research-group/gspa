@@ -98,7 +98,8 @@ class IntegrationWorkflowConfig {
     File gapPriorPathwayGroupsFile
     File gapPriorOrganismReactionsFile
     Integer gapPriorContextWindowBp = 10000
-    boolean gapPriorEcNamespaceFix = false
+    /** Gap-prior EC-namespace repair with GO-image boost; default on since 3.1.0-dev, false = 3.0.x release behaviour. */
+    boolean gapPriorEcNamespaceFix = true
     double cgLambda = 1.0d
     int cgMinSupport = 3
     boolean cgRequireCredible = true

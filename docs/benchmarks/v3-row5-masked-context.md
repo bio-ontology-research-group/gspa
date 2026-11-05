@@ -48,7 +48,7 @@ The first context arm of the pilot reported that the context support was never c
 defect of the release engine: integrated EC candidates are keyed `EC:x.x.x.x` while gap records carry bare
 `x.x.x.x`, so the gap-filling prior's targeted rescue never matches an EC candidate and only GO terms mapped from
 gap ECs are reached. This explains the earlier row-5 result (the gap prior changed GO rows but no Price EC call). A
-repair flag was added to the 3.1.0-dev engine (`--gap-prior-ec-namespace-fix`, off by default; the default stays
+repair flag was added to the 3.1.0-dev engine (`--gap-prior-ec-namespace-fix`, off by default at the time; on by default since 2026-11-05, see `CHANGELOG.md`; with the repair off the output stays
 byte-identical to 3.0.1), two arms were added (`gapsfix`, `sham_gapsfix`), every context arm runs with the repair on,
 and the contrasts were amended before any outcome was read (plan deviation of 2026-11-02). The repair is a method
 change on the same footing as the context weighting and is reported as such.
@@ -161,7 +161,7 @@ Row 5 reading (plan 3.7): the pathway-only versus universal versus organism-spec
 61 held-out enzyme loci (253 cells) that carry actual, derived gaps with pathway context, in the deterministic
 gap prior, with unmasked and sham controls; the measured answer is that none of the three modes improves the
 assignment and that the mode choice changes a handful of loci. The one systematic, consistent improvement found is
-the repair of the gap prior itself, a 3.1.0-dev method change that is off by default and recommended for the next
+the repair of the gap prior itself, a 3.1.0-dev method change that was off by default (on by default since 2026-11-05) and recommended for the next
 release after a Price and cohort regression run of the full pipeline with the flag on.
 
 ## Limits

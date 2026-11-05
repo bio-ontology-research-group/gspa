@@ -11,7 +11,8 @@ user-visible deltas; for measured impact, follow the cross-references.
 ## 3.1.0-dev (unreleased)
 
 - Context-weighted gap prior (`--gap-prior-context-mode`), off by default; `none` is byte-identical to 3.0.1.
-- `--gap-prior-ec-namespace-fix` (off by default): the gap-filling prior compares EC ids of gap records (bare) and integrated candidates (`EC:` prefixed) in one namespace; without it the targeted rescue never reaches an EC candidate (found 2026-11-02 on the masked-locus benchmark).
+- Gap-prior repair, **on by default** (2026-11-05): the gap-filling prior compares EC ids of gap records (bare) and integrated candidates (`EC:` prefixed) in one namespace; without it the targeted rescue never reaches an EC candidate (found 2026-11-02 on the masked-locus benchmark). When the rescue boosts an EC row it also boosts that protein's existing GO rows mapped from the EC by ec2go (same rescue rule, maximum not sum), so GO users keep the calls. Off switch: `--no-gap-prior-ec-namespace-fix` or workflow key `gapPriorEcNamespaceFix: false`, byte-identical to 3.0.x. Evidence: [regression](docs/benchmarks/v3-gapfix-regression.md), [speed](docs/benchmarks/v3-gapfix-speed.md), [GO image](docs/benchmarks/v3-gapfix-go-boost.md).
+- Integration loop: priors are dispatched statically (`PriorEngine`, `IterativeRefiner`); dense predictor matrices integrate about 3 times faster with byte-identical output.
 
 ## Unreleased audit repairs
 
