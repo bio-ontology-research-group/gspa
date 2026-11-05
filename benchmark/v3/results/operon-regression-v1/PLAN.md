@@ -109,4 +109,9 @@ FROZEN: 2026-11-05, candidate engine commit 827673b2 (jar `ff07c25f…`), base j
 
 ## Deviations
 
-(none)
+- 2026-11-05 (before any outcome was read; no rule or measure changed). The first code slice staged on Shaheen
+  missed the top-level `benchmark/v3/*.py` files, so the first two contract jobs (15828672–73) and the first routes
+  job (15828674) failed at import before any engine ran. The slice was corrected, the failed cell folders removed, and
+  the jobs resubmitted (15828677–79).
+- 2026-11-05 (after the run, before the evaluation). Added the controlled-timing summary from the six timing receipts
+  to the report (the evaluator's runtime table covers the main run only); no decision input changed.
