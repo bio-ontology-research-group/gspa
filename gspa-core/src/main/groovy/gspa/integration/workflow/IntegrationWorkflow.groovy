@@ -33,6 +33,7 @@ import gspa.integration.prior.EssentialityPrior
 import gspa.integration.prior.GapContextSupport
 import gspa.integration.prior.GapFillingPrior
 import gspa.integration.prior.GenomicContextPrior
+import gspa.integration.prior.OperonEcSupport
 import gspa.integration.cohort.ContextMode
 import gspa.integration.promotion.AllAboveThresholdStrategy
 import gspa.integration.promotion.BeamSearchStrategy
@@ -110,6 +111,7 @@ class IntegrationWorkflow {
     private ExternalContext explicitContext
     private LearnedContextModel learnedModel
     private GapContextSupport gapContextSupport
+    private OperonEcSupport operonEcSupport
     /** Actual AntiFam outcome supplied by the annotation route, never inferred from absent hits. */
     String antiFamScanStatus
     /** Current annotation-run observations only; standalone integration must supply its own inputs. */
@@ -306,7 +308,7 @@ class IntegrationWorkflow {
         if (c.outFile != null) {
             files << c.outFile
             ['.stages.json', '.rescues.tsv', '.modules.json', '.learned.json', '.cohort.json', '.quality.json',
-             '.gaps.jsonl', '.gap-context.json', '.gap-prior-context.json'].each { files << new File(c.outFile.absolutePath + it) }
+             '.gaps.jsonl', '.gap-context.json', '.gap-prior-context.json', '.operon-ec-prior.json'].each { files << new File(c.outFile.absolutePath + it) }
             // Only files a stage writes are removed (and the directory if that leaves it empty): a directory
             // that happens to carry the name but holds anything else is left alone.
             ['.experiments', '.community'].each { String suffix ->
@@ -352,6 +354,10 @@ class IntegrationWorkflow {
         if (gapContextSupport?.lastReport != null) {
             new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(
                 new File(c.outFile.absolutePath + '.gap-prior-context.json'), gapContextSupport.lastReport)
+        }
+        if (operonEcSupport?.lastReport != null) {
+            new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(
+                new File(c.outFile.absolutePath + '.operon-ec-prior.json'), operonEcSupport.lastReport)
         }
         if (result.state.metabolicGapsAvailable) {
             new File(c.outFile.absolutePath + '.gaps.jsonl').withWriter('UTF-8') { writer ->
@@ -457,6 +463,38 @@ class IntegrationWorkflow {
                 gap_prior_context_window_bp: c.gapPriorContextWindowBp ?: 10000,
                 gap_prior_ec_namespace_fix: c.gapPriorEcNamespaceFix
             ])
+        }
+        if (operonEcSupport != null) {
+            if (operonEcSupport.lastReport == null) {
+                double alphaGapCtxVal = theta?.alpha_gap_ctx != null ? (theta.alpha_gap_ctx as Number).doubleValue() : 1.5d
+                operonEcSupport.boostsFor(state, alphaGapCtxVal)
+            }
+            Map<String, Object> rep = operonEcSupport.lastReport
+            Map<String, Object> ecNote = new LinkedHashMap<String, Object>([
+                operon_ec_prior          : true,
+                operon_ec_status         : rep.status,
+                window                   : rep.window,
+                window_genes             : rep.window_genes,
+                window_bp                : rep.window_bp,
+                operon_gap_bp            : rep.operon_gap_bp,
+                weight                   : rep.weight,
+                alpha_gap_ctx            : rep.alpha_gap_ctx,
+                gap_only                 : rep.gap_only,
+                anchor_control           : rep.anchor_control,
+                control_seed             : rep.control_seed,
+                n_placed_proteins        : rep.n_placed_proteins,
+                n_neighbourhoods_nonempty: rep.n_neighbourhoods_nonempty,
+                n_module_ecs             : rep.n_module_ecs,
+                n_gap_ecs                : rep.n_gap_ecs,
+                n_anchor_genes           : rep.n_anchor_genes,
+                n_boosted_keys           : rep.n_boosted_keys,
+            ])
+            if (rep.containsKey('competition')) {
+                ecNote.put('competition', rep.competition)
+                ecNote.put('competition_margin', rep.competition_margin)
+                ecNote.put('relative_delta', rep.relative_delta)
+            }
+            audit.note('evidence_integration', ecNote)
         }
         println "  Produced ${integrated.annotations.size()} integrated annotations"
 
@@ -798,10 +836,32 @@ class IntegrationWorkflow {
             p.ecNamespaceFix = c.gapPriorEcNamespaceFix
             engine.register(p, (priorWeights.gap_filling ?: 1.0) as double)
         }
+        operonEcSupport = null
+        if (c.operonEcPrior) {
+            double alphaGapCtxVal = theta.alpha_gap_ctx != null ? (theta.alpha_gap_ctx as Number).doubleValue() : 1.5d
+            operonEcSupport = new OperonEcSupport(
+                window: (c.operonEcWindow ?: 'operon').trim().toLowerCase(Locale.ROOT),
+                windowGenes: c.operonEcWindowGenes,
+                windowBp: c.operonEcWindowBp,
+                operonGapBp: c.operonEcOperonGapBp,
+                weight: c.operonEcWeight,
+                alphaGapCtx: alphaGapCtxVal,
+                gapOnly: c.operonEcGapOnly,
+                anchorControl: (c.operonEcAnchorControl ?: 'none').trim().toLowerCase(Locale.ROOT),
+                controlSeed: c.operonEcControlSeed,
+                competition: (c.operonEcCompetition ?: 'none').trim().toLowerCase(Locale.ROOT),
+                competitionMargin: c.operonEcCompetitionMargin,
+                relativeDelta: c.operonEcRelativeDelta
+            )
+        }
         if ('genomic_context' in enabled) {
             def p = new GenomicContextPrior()
             if (theta.alpha_ctx != null) p.alphaCtx = (theta.alpha_ctx as Number).doubleValue()
             if (theta.alpha_gap_ctx != null) p.alphaGapCtx = (theta.alpha_gap_ctx as Number).doubleValue()
+            if (operonEcSupport != null) {
+                p.operonEcPrior = true
+                p.operonEcSupport = operonEcSupport
+            }
             engine.register(p, (priorWeights.genomic_context ?: 1.0) as double)
         }
         if ('homology_transfer' in enabled) {

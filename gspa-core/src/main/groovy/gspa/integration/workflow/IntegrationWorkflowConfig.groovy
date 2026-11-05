@@ -24,6 +24,9 @@ class IntegrationWorkflowConfig {
     static final Set<String> ENFORCE_MODES = ['relax', 'remove', 'downrank', 'flag', 'minimal-flip'].asImmutable()
     static final Set<String> DARK_MATTER_MODES = ['separate', 'top-q', 'distributed'].asImmutable()
     static final Set<String> GAP_PRIOR_CONTEXT_MODES = ['none', 'universal', 'pathway', 'organism'].asImmutable()
+    static final Set<String> OPERON_EC_WINDOWS = ['operon', 'genes', 'bp'].asImmutable()
+    static final Set<String> OPERON_EC_ANCHOR_CONTROLS = ['none', 'random'].asImmutable()
+    static final Set<String> OPERON_EC_COMPETITION_MODES = ['none', 'exclusive', 'relative'].asImmutable()
     static final String DEFAULT_PRIORS = 'essentiality,coherence,consistency,anatomical,gap_filling,genomic_context'
     private static final ObjectMapper MAPPER = new ObjectMapper()
         .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, true)
@@ -100,6 +103,18 @@ class IntegrationWorkflowConfig {
     Integer gapPriorContextWindowBp = 10000
     /** Gap-prior EC-namespace repair with GO-image boost; default on since 3.1.0-dev, false = 3.0.x release behaviour. */
     boolean gapPriorEcNamespaceFix = true
+    boolean operonEcPrior = false
+    String operonEcWindow = 'operon'
+    int operonEcWindowGenes = 3
+    int operonEcWindowBp = 5000
+    int operonEcOperonGapBp = 300
+    double operonEcWeight = 1.0d
+    boolean operonEcGapOnly = false
+    String operonEcAnchorControl = 'none'
+    long operonEcControlSeed = 20261104L
+    String operonEcCompetition = 'none'
+    double operonEcCompetitionMargin = 1.0d
+    double operonEcRelativeDelta = 0.1d
     double cgLambda = 1.0d
     int cgMinSupport = 3
     boolean cgRequireCredible = true
@@ -250,6 +265,36 @@ class IntegrationWorkflowConfig {
         }
         if (gapPriorContextWindowBp == null || gapPriorContextWindowBp < 1) {
             throw new IllegalArgumentException("--gap-prior-context-window-bp must be >= 1")
+        }
+        String ecWin = (operonEcWindow ?: '').trim().toLowerCase(Locale.ROOT)
+        if (!OPERON_EC_WINDOWS.contains(ecWin)) {
+            throw new IllegalArgumentException("Unknown operon-ec-window '${operonEcWindow}'. Choose: ${OPERON_EC_WINDOWS.join(', ')}")
+        }
+        if (operonEcWindowGenes < 1) {
+            throw new IllegalArgumentException("--operon-ec-window-genes must be >= 1")
+        }
+        if (operonEcWindowBp < 1) {
+            throw new IllegalArgumentException("--operon-ec-window-bp must be >= 1")
+        }
+        if (operonEcOperonGapBp < 0) {
+            throw new IllegalArgumentException("--operon-ec-operon-gap-bp must be >= 0")
+        }
+        if (!Double.isFinite(operonEcWeight) || operonEcWeight < 0.0d) {
+            throw new IllegalArgumentException("--operon-ec-weight must be >= 0")
+        }
+        String ecCtrl = (operonEcAnchorControl ?: '').trim().toLowerCase(Locale.ROOT)
+        if (!OPERON_EC_ANCHOR_CONTROLS.contains(ecCtrl)) {
+            throw new IllegalArgumentException("Unknown operon-ec-anchor-control '${operonEcAnchorControl}'. Choose: ${OPERON_EC_ANCHOR_CONTROLS.join(', ')}")
+        }
+        String ecComp = (operonEcCompetition ?: '').trim().toLowerCase(Locale.ROOT)
+        if (!OPERON_EC_COMPETITION_MODES.contains(ecComp)) {
+            throw new IllegalArgumentException("Unknown operon-ec-competition '${operonEcCompetition}'. Choose: ${OPERON_EC_COMPETITION_MODES.join(', ')}")
+        }
+        if (Double.isNaN(operonEcCompetitionMargin) || operonEcCompetitionMargin < 0.0d) {
+            throw new IllegalArgumentException("--operon-ec-competition-margin must be >= 0 and not NaN")
+        }
+        if (!Double.isFinite(operonEcRelativeDelta) || operonEcRelativeDelta <= 0.0d) {
+            throw new IllegalArgumentException("--operon-ec-relative-delta must be finite and > 0")
         }
         // An explicitly named reference must exist: a missing file is an error, not an absent prior.
         Map<String, File> named = [goOwlFile: goOwlFile, essentialFunctionsFile: essentialFunctionsFile,
