@@ -197,3 +197,7 @@ main run), spent on the competition check.
 | Protein ids, runs, routes | `operon-regression-submit.sh JAR_SHA BASE_JAR_SHA protein-ids / contract / routes / main / cohort / timing` (jobs 15828664, 15828677–79, 15828733–15828828) |
 | Identity, evaluation | parts `goboost-identity` (15830560), `evaluate` (15830561); `operon_regression/{goboost_identity,evaluate}.py` |
 | Tests | `PYTHONPATH=benchmark/v3 python -m unittest discover -s benchmark/v3/tests -p 'test_*regression*.py'` (19) |
+
+## Switched on by default (2026-11-05)
+
+On branch `agent/operon-default-on`, the regression's `on` arm is now the engine and workflow default (`--operon-ec-prior --operon-ec-window bp --operon-ec-window-bp 5000 --operon-ec-weight 1.5 --operon-ec-competition exclusive --operon-ec-competition-margin Infinity`; workflow keys `operonEcPrior: true`, `operonEcWindow: "bp"`, `operonEcWindowBp: 5000`, `operonEcWeight: 1.5`, `operonEcCompetition: "exclusive"`, `operonEcCompetitionMargin: "Infinity"`). Runs without a genome layout skip `<out>.operon-ec-prior.json` and the operon ledger note so layout-free outputs remain byte-identical to the previous default. Off switch: `--no-operon-ec-prior` or workflow key `operonEcPrior: false` (`OperonDefaultOnIdentitySpec`, `benchmark/v3/shaheen/operon-default-on-check.sbatch`).

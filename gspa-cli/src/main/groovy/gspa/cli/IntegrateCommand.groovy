@@ -317,52 +317,53 @@ class IntegrateCommand implements Runnable {
                 '--no-gap-prior-ec-namespace-fix restores the 3.0.x release behaviour (byte-identical output).')
     boolean gapPriorEcNamespaceFix = true
 
-    @Option(names = ['--operon-ec-prior'],
-            description = 'Enable the EC branch of the genomic-context prior for KEGG module co-annotation in genomic neighbourhoods (default off, which is today\'s behaviour).')
-    boolean operonEcPrior = false
+    @Option(names = ['--operon-ec-prior'], negatable = true, defaultValue = 'true', fallbackValue = 'true',
+            description = 'EC branch of the genomic-context prior for KEGG module co-annotation in genomic neighbourhoods ' +
+                '(default on since 3.1.0-dev; --no-operon-ec-prior restores the previous behaviour, byte-identical).')
+    boolean operonEcPrior = true
 
     @Option(names = ['--operon-ec-window'],
-            description = 'Neighbourhood window mode for --operon-ec-prior (operon|genes|bp; default operon; default off, which is today\'s behaviour).')
-    String operonEcWindow = 'operon'
+            description = 'Neighbourhood window mode for --operon-ec-prior (operon|genes|bp; default bp).')
+    String operonEcWindow = 'bp'
 
     @Option(names = ['--operon-ec-window-genes'],
-            description = 'Number of genes on each side in contig order for --operon-ec-window genes (default 3; default off, which is today\'s behaviour).')
+            description = 'Number of genes on each side in contig order for --operon-ec-window genes (default 3).')
     int operonEcWindowGenes = 3
 
     @Option(names = ['--operon-ec-window-bp'],
-            description = 'Midpoint half-width in bp for --operon-ec-window bp (default 5000; default off, which is today\'s behaviour).')
+            description = 'Midpoint half-width in bp for --operon-ec-window bp (default 5000).')
     int operonEcWindowBp = 5000
 
     @Option(names = ['--operon-ec-operon-gap-bp'],
-            description = 'Maximum intergenic gap in bp for same-strand co-operonic runs in --operon-ec-window operon (default 300; default off, which is today\'s behaviour).')
+            description = 'Maximum intergenic gap in bp for same-strand co-operonic runs in --operon-ec-window operon (default 300).')
     int operonEcOperonGapBp = 300
 
     @Option(names = ['--operon-ec-weight'],
-            description = 'Log-odds boost weight for --operon-ec-prior (default 1.0; default off, which is today\'s behaviour).')
-    double operonEcWeight = 1.0d
+            description = 'Log-odds boost weight for --operon-ec-prior (default 1.5).')
+    double operonEcWeight = 1.5d
 
     @Option(names = ['--operon-ec-gap-only'],
-            description = 'Boost only EC candidates matching a metabolic gap in --operon-ec-prior (default off, which is today\'s behaviour).')
+            description = 'Boost only EC candidates matching a metabolic gap in --operon-ec-prior (default false).')
     boolean operonEcGapOnly = false
 
     @Option(names = ['--operon-ec-anchor-control'],
-            description = 'Anchor control mode for --operon-ec-prior (none|random; default none; default off, which is today\'s behaviour).')
+            description = 'Anchor control mode for --operon-ec-prior (none|random; default none).')
     String operonEcAnchorControl = 'none'
 
     @Option(names = ['--operon-ec-control-seed'],
-            description = 'RNG seed for --operon-ec-anchor-control random (default 20261104; default off, which is today\'s behaviour).')
+            description = 'RNG seed for --operon-ec-anchor-control random (default 20261104).')
     long operonEcControlSeed = 20261104L
 
     @Option(names = ['--operon-ec-competition'],
-            description = 'Competition mode for --operon-ec-prior (none|exclusive|relative; default none; default off, which is today\'s behaviour).')
-    String operonEcCompetition = 'none'
+            description = 'Competition mode for --operon-ec-prior (none|exclusive|relative; default exclusive).')
+    String operonEcCompetition = 'exclusive'
 
-    @Option(names = ['--operon-ec-competition-margin'],
-            description = 'Log-odds competition margin for --operon-ec-competition (default 1.0; default off, which is today\'s behaviour).')
-    double operonEcCompetitionMargin = 1.0d
+    @Option(names = ['--operon-ec-competition-margin'], defaultValue = 'Infinity',
+            description = 'Log-odds competition margin for --operon-ec-competition (default Infinity).')
+    double operonEcCompetitionMargin = Double.POSITIVE_INFINITY
 
     @Option(names = ['--operon-ec-relative-delta'],
-            description = 'Log-odds step above the best unboosted rival for --operon-ec-competition relative (default 0.1; default off, which is today\'s behaviour).')
+            description = 'Log-odds step above the best unboosted rival for --operon-ec-competition relative (default 0.1).')
     double operonEcRelativeDelta = 0.1d
 
     // --- Phase 12 M2 cross-genome LR flags ---

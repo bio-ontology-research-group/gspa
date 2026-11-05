@@ -75,9 +75,10 @@ class OperonEcPriorIdentitySpec extends Specification {
         ]
 
         when:
-        int codeUnchanged = execute(commonArgs + ['--out', outUnchanged.path])
+        int codeUnchanged = execute(commonArgs + ['--out', outUnchanged.path, '--no-operon-ec-prior'])
         int codeDefaults = execute(commonArgs + [
             '--out', outDefaults.path,
+            '--no-operon-ec-prior',
             '--operon-ec-window', 'operon',
             '--operon-ec-window-genes', '3',
             '--operon-ec-window-bp', '5000',
@@ -115,8 +116,14 @@ class OperonEcPriorIdentitySpec extends Specification {
         ]
 
         when:
-        int codeOff = execute(commonArgs + ['--out', outOff.path])
-        int codeOn = execute(commonArgs + ['--out', outOn.path, '--operon-ec-prior'])
+        int codeOff = execute(commonArgs + ['--out', outOff.path, '--no-operon-ec-prior'])
+        int codeOn = execute(commonArgs + [
+            '--out', outOn.path,
+            '--operon-ec-prior',
+            '--operon-ec-window', 'operon',
+            '--operon-ec-weight', '1.0',
+            '--operon-ec-competition', 'none',
+        ])
 
         then:
         codeOff == 0
@@ -212,31 +219,35 @@ class OperonEcPriorIdentitySpec extends Specification {
         ]
 
         when:
-        int cDefaultOff = execute(commonArgs + ['--out', outDefaultOff.path])
-        int cExclOff = execute(commonArgs + ['--out', outExclOff.path, '--operon-ec-competition', 'exclusive'])
-        int cPriorAlone = execute(commonArgs + ['--out', outPriorAlone.path, '--operon-ec-prior'])
-        int cPriorNone = execute(commonArgs + ['--out', outPriorNone.path, '--operon-ec-prior', '--operon-ec-competition', 'none'])
+        int cDefaultOff = execute(commonArgs + ['--out', outDefaultOff.path, '--no-operon-ec-prior'])
+        int cExclOff = execute(commonArgs + ['--out', outExclOff.path, '--no-operon-ec-prior', '--operon-ec-competition', 'exclusive'])
+        int cPriorAlone = execute(commonArgs + ['--out', outPriorAlone.path, '--operon-ec-prior', '--operon-ec-window', 'operon', '--operon-ec-weight', '1.0'])
+        int cPriorNone = execute(commonArgs + ['--out', outPriorNone.path, '--operon-ec-prior', '--operon-ec-window', 'operon', '--operon-ec-weight', '1.0', '--operon-ec-competition', 'none'])
         int cPriorExcl = execute(commonArgs + [
             '--out', outPriorExcl.path,
             '--operon-ec-prior',
+            '--operon-ec-window', 'operon',
+            '--operon-ec-weight', '1.0',
             '--operon-ec-competition', 'exclusive',
             '--operon-ec-competition-margin', 'Infinity',
         ])
 
-        then: 'without --operon-ec-prior, passing --operon-ec-competition exclusive leaves output byte-identical to default run'
+        then: 'with --no-operon-ec-prior, passing --operon-ec-competition exclusive leaves output byte-identical to off run'
         cDefaultOff == 0
         cExclOff == 0
         outDefaultOff.bytes == outExclOff.bytes
         normalizedLedger(outDefaultOff) == normalizedLedger(outExclOff)
         !new File(outExclOff.path + '.operon-ec-prior.json').exists()
 
-        and: 'with --operon-ec-prior --operon-ec-competition none, integrated TSV and operon-ec report are byte-identical to --operon-ec-prior alone'
+        and: 'explicit --operon-ec-competition exclusive --operon-ec-competition-margin Infinity matches the default competition settings, while none omits competition report keys'
         cPriorAlone == 0
         cPriorNone == 0
-        outPriorAlone.bytes == outPriorNone.bytes
+        outPriorAlone.bytes == outPriorExcl.bytes
         new File(outPriorAlone.path + '.operon-ec-prior.json').bytes ==
-            new File(outPriorNone.path + '.operon-ec-prior.json').bytes
-        normalizedLedger(outPriorAlone) == normalizedLedger(outPriorNone)
+            new File(outPriorExcl.path + '.operon-ec-prior.json').bytes
+        normalizedLedger(outPriorAlone) == normalizedLedger(outPriorExcl)
+        outPriorNone.bytes == outPriorExcl.bytes
+        !mapper.readValue(new File(outPriorNone.path + '.operon-ec-prior.json'), Map).containsKey('competition')
 
         and: 'with exclusive on, the run succeeds and the report and ledger carry the new keys'
         cPriorExcl == 0

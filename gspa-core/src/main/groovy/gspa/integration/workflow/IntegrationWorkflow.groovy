@@ -225,7 +225,7 @@ class IntegrationWorkflow {
 
                 // --- Prior engine and refiner ---
                 refiner = new IterativeRefiner(combiner)
-                refiner.priorEngine = buildPriorEngine(theta, c.enabledPriorSet())
+                refiner.priorEngine = buildPriorEngine(theta, c.enabledPriorSet(), state)
                 if (theta.max_iter != null)  refiner.maxIter = (theta.max_iter as Number).intValue()
                 if (theta.epsilon != null)   refiner.epsilon = (theta.epsilon as Number).doubleValue()
                 if (theta.damping != null)   refiner.damping = (theta.damping as Number).doubleValue()
@@ -760,7 +760,7 @@ class IntegrationWorkflow {
         suggester
     }
 
-    private PriorEngine buildPriorEngine(Map theta, Set<String> enabled) {
+    private PriorEngine buildPriorEngine(Map theta, Set<String> enabled, IntegrationState state = null) {
         def engine = new PriorEngine()
         Map priorWeights = (theta.prior_weights ?: [:]) as Map
 
@@ -837,10 +837,10 @@ class IntegrationWorkflow {
             engine.register(p, (priorWeights.gap_filling ?: 1.0) as double)
         }
         operonEcSupport = null
-        if (c.operonEcPrior) {
+        if (c.operonEcPrior && ('genomic_context' in enabled) && state?.genomeLayout != null) {
             double alphaGapCtxVal = theta.alpha_gap_ctx != null ? (theta.alpha_gap_ctx as Number).doubleValue() : 1.5d
             operonEcSupport = new OperonEcSupport(
-                window: (c.operonEcWindow ?: 'operon').trim().toLowerCase(Locale.ROOT),
+                window: (c.operonEcWindow ?: 'bp').trim().toLowerCase(Locale.ROOT),
                 windowGenes: c.operonEcWindowGenes,
                 windowBp: c.operonEcWindowBp,
                 operonGapBp: c.operonEcOperonGapBp,
@@ -849,7 +849,7 @@ class IntegrationWorkflow {
                 gapOnly: c.operonEcGapOnly,
                 anchorControl: (c.operonEcAnchorControl ?: 'none').trim().toLowerCase(Locale.ROOT),
                 controlSeed: c.operonEcControlSeed,
-                competition: (c.operonEcCompetition ?: 'none').trim().toLowerCase(Locale.ROOT),
+                competition: (c.operonEcCompetition ?: 'exclusive').trim().toLowerCase(Locale.ROOT),
                 competitionMargin: c.operonEcCompetitionMargin,
                 relativeDelta: c.operonEcRelativeDelta
             )

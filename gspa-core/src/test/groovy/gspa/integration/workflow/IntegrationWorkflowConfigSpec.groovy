@@ -74,17 +74,17 @@ class IntegrationWorkflowConfigSpec extends Specification {
         def cfg = new IntegrationWorkflowConfig()
 
         expect: 'defaults match specification'
-        !cfg.operonEcPrior
-        cfg.operonEcWindow == 'operon'
+        cfg.operonEcPrior
+        cfg.operonEcWindow == 'bp'
         cfg.operonEcWindowGenes == 3
         cfg.operonEcWindowBp == 5000
         cfg.operonEcOperonGapBp == 300
-        cfg.operonEcWeight == 1.0d
+        cfg.operonEcWeight == 1.5d
         !cfg.operonEcGapOnly
         cfg.operonEcAnchorControl == 'none'
         cfg.operonEcControlSeed == 20261104L
-        cfg.operonEcCompetition == 'none'
-        cfg.operonEcCompetitionMargin == 1.0d
+        cfg.operonEcCompetition == 'exclusive'
+        cfg.operonEcCompetitionMargin == Double.POSITIVE_INFINITY
         cfg.operonEcRelativeDelta == 0.1d
 
         when: 'valid window modes, control modes, competition modes, Infinity margin, and zero boundary for gap-bp and weight'
