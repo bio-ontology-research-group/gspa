@@ -96,14 +96,14 @@ L^{(0)}(p, f) = \operatorname{clip}\Bigl(\log \tfrac{P_0(p, f)}{1 - P_0(p, f)},\
 
 \( L^{(0)} \) is the *anchor*: it is computed once and is never overwritten by later stages. Stage 1 adds prior shifts to it at every iteration.
 
-### Within-protein EC conflict-ranking alignment (optional)
+### Within-protein EC conflict-ranking alignment
 
 When multiple deep-learning EC predictors are merged (`clean`, `mapred`, `deepectransformer`/`enzbert`, `deepprozyme`/`dpz`, `graphec`, `topec`), two properties of the default correlation-group assignment can invert the within-protein ranking of competing EC candidates relative to sequence evidence:
 
 1. `STRUCTURE_DEEPLEARNING` carries reliability \( r_e = 0.75 \) whereas `SEQUENCE_DEEPLEARNING` and `PROTEIN_LM_EMBEDDING` carry \( r_e = 0.65 \), capping any sequence-only candidate under the default Platt curve at \( 0.65 \times \sigma(2.0) = 0.5725 \) while a single `topec` structure-DL claim reaches \( 0.6606 \) (`raw_score > 0.79`).
 2. Four sequence-DL predictors agreeing on one EC collapse via `max` inside `ml_protein_seq` (\( \beta_{\text{so}} = 0 \)), whereas a single sequence-DL claim paired with a weak `structure` claim (`graphec` or `topec`, whose fallback Platt curve maps even \( s = 0.05 \) to \( \tilde q = 0.1419 \)) pools across two groups via Noisy-OR.
 
-Passing `--stage1-conflict-ranking-fix` (or setting workflow key `stage1ConflictRankingFix: true`, off by default) enables `EvidenceCombiner.alignProteinConflictLikelihoods` during Stage 0 likelihood initialization:
+By default (`--stage1-conflict-ranking-fix`, or workflow key `stage1ConflictRankingFix: true`; `--no-stage1-conflict-ranking-fix` or `stage1ConflictRankingFix: false` restores the previous behaviour), `EvidenceCombiner.alignProteinConflictLikelihoods` runs during Stage 0 likelihood initialization:
 
 - On proteins with at least two competing `EC` candidates and multi-predictor or mixed sequence/structure deep-learning evidence, each candidate is scored by a unified deep-learning conflict ranker `computeConflictRankingScore` that places `SEQUENCE_DEEPLEARNING`, `PROTEIN_LM_EMBEDDING` (weight `0.65`), and `STRUCTURE_DEEPLEARNING` (weight `--stage1-conflict-structure-weight`, default `0.60`) into a single `dl_all` correlation group with a distinct-source second-opinion bonus `--stage1-conflict-second-opinion-bonus` (default `0.05`).
 - Competing EC candidates on the protein are partitioned into the called tier (\( L^{(0)} \ge 0 \), floor \( p = 0.5 \)) and the uncalled tier (\( L^{(0)} < 0 \), floor \( p = 10^{-4} \)), ordered within each tier by decreasing conflict-ranking score, and any lower-ranked rival whose baseline \( P_0(p, f) \) exceeds a higher-ranked candidate in the same tier is monotone-capped below it.
@@ -116,7 +116,7 @@ Passing `--stage1-conflict-ranking-fix` (or setting workflow key `stage1Conflict
 | Platt coefficients \( (a_e, b_e) \) | table above | supply `calibrated_prob` in the claims file |
 | Reliability \( r_e \) | table above | `reliability` object in the `--theta` JSON, keyed by evidence-type name |
 | Second-opinion bonus \( \beta_{\text{so}} \) | 0.0 | `second_opinion_bonus` in the `--theta` JSON |
-| Within-protein EC conflict-ranking fix | `false` | `--stage1-conflict-ranking-fix` or workflow key `stage1ConflictRankingFix` (`stage1_conflict_ranking_fix` in `--theta`) |
+| Within-protein EC conflict-ranking fix | `true` | `--no-stage1-conflict-ranking-fix` / `--stage1-conflict-ranking-fix` or workflow key `stage1ConflictRankingFix` (`stage1_conflict_ranking_fix` in `--theta`) |
 | Conflict structure-DL weight | 0.60 | `--stage1-conflict-structure-weight` or workflow key `stage1ConflictStructureWeight` |
 | Conflict second-opinion bonus | 0.05 | `--stage1-conflict-second-opinion-bonus` or workflow key `stage1ConflictSecondOpinionBonus` |
 | Log-odds clip | \([-12, 12]\) | fixed |

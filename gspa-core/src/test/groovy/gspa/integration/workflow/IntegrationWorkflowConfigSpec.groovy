@@ -90,7 +90,7 @@ class IntegrationWorkflowConfigSpec extends Specification {
         cfg.operonEcCompetition == 'exclusive'
         cfg.operonEcCompetitionMargin == Double.POSITIVE_INFINITY
         cfg.operonEcRelativeDelta == 0.1d
-        !cfg.stage1ConflictRankingFix
+        cfg.stage1ConflictRankingFix
         cfg.stage1ConflictStructureWeight == 0.60d
         cfg.stage1ConflictSecondOpinionBonus == 0.05d
 

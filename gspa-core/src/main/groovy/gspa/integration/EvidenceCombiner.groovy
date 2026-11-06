@@ -35,12 +35,17 @@ class EvidenceCombiner {
     double secondOpinionBonus = 0.0
 
     /**
-     * Enable within-protein EC conflict-ranking alignment (Stage 0/1 repair; default false).
+     * Enable within-protein EC conflict-ranking alignment (Stage 0/1 repair; default true since 3.1.0-dev;
+     * false restores the previous behaviour).
      * When enabled, competing EC candidates on a protein with multi-predictor deep-learning
      * evidence have their Stage-0 likelihoods aligned to the unified deep-learning conflict-ranking
      * score {@link #computeConflictRankingScore(List)} without crossing the 0.5 call threshold.
      */
-    boolean conflictRankingFix = false
+    boolean conflictRankingFix = true
+
+    boolean isStage1ConflictRankingFix() { conflictRankingFix }
+    boolean getStage1ConflictRankingFix() { conflictRankingFix }
+    void setStage1ConflictRankingFix(boolean v) { this.conflictRankingFix = v }
 
     /**
      * Reliability weight for {@link EvidenceType#STRUCTURE_DEEPLEARNING} inside the unified

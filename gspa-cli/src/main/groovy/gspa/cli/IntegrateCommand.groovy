@@ -366,12 +366,13 @@ class IntegrateCommand implements Runnable {
             description = 'Log-odds step above the best unboosted rival for --operon-ec-competition relative (default 0.1).')
     double operonEcRelativeDelta = 0.1d
 
-    @Option(names = ['--stage1-conflict-ranking-fix'], negatable = true,
-            description = 'Enable the Stage 0/1 within-protein conflict-ranking fix for competing EC candidates (default false): ' +
+    @Option(names = ['--stage1-conflict-ranking-fix'], negatable = true, defaultValue = 'true', fallbackValue = 'true',
+            description = 'Stage 0/1 within-protein conflict-ranking fix for competing EC candidates ' +
+                '(default on since 3.1.0-dev; --no-stage1-conflict-ranking-fix restores the previous behaviour, byte-identical): ' +
                 'ranks competing multi-predictor EC candidates per protein under a unified deep-learning correlation group ' +
                 '(sequence weight 0.65, structure weight --stage1-conflict-structure-weight, distinct-source second-opinion bonus ' +
                 '--stage1-conflict-second-opinion-bonus) and caps inverted lower-ranked rivals within the same call tier.')
-    boolean stage1ConflictRankingFix = false
+    boolean stage1ConflictRankingFix = true
 
     @Option(names = ['--stage1-conflict-structure-weight'],
             description = 'Effective STRUCTURE_DEEPLEARNING reliability weight inside the unified deep-learning conflict ranker when --stage1-conflict-ranking-fix is enabled (default 0.60).')

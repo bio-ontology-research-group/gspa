@@ -39,11 +39,27 @@ class IterativeRefiner {
     int maxIter = 6
     double epsilon = 0.005
     double damping = 0.5
+    Boolean stage1ConflictRankingFixOverride = null
     int lastConflictAdjustedProteins = 0
     int lastConflictAdjustedKeys = 0
 
     IterativeRefiner(EvidenceCombiner combiner) {
         this.combiner = combiner
+    }
+
+    boolean isStage1ConflictRankingFix() {
+        stage1ConflictRankingFixOverride != null ? (boolean) stage1ConflictRankingFixOverride : (combiner != null ? combiner.conflictRankingFix : true)
+    }
+
+    boolean getStage1ConflictRankingFix() {
+        isStage1ConflictRankingFix()
+    }
+
+    void setStage1ConflictRankingFix(boolean v) {
+        this.stage1ConflictRankingFixOverride = v
+        if (combiner != null) {
+            combiner.conflictRankingFix = v
+        }
     }
 
     /**
@@ -64,7 +80,7 @@ class IterativeRefiner {
         }
         lastConflictAdjustedProteins = 0
         lastConflictAdjustedKeys = 0
-        if (combiner.conflictRankingFix) {
+        if (isStage1ConflictRankingFix() && combiner.conflictRankingFix) {
             Map<String, Integer> adj = combiner.alignProteinConflictLikelihoods(byKey, likelihood)
             lastConflictAdjustedProteins = adj.adjustedProteins ?: 0
             lastConflictAdjustedKeys = adj.adjustedKeys ?: 0

@@ -116,8 +116,8 @@ class IntegrationWorkflowConfig {
     String operonEcCompetition = 'exclusive'
     double operonEcCompetitionMargin = Double.POSITIVE_INFINITY
     double operonEcRelativeDelta = 0.1d
-    /** Stage 0/1 within-protein conflict-ranking fix for competing EC candidates (default off; --stage1-conflict-ranking-fix enables). */
-    boolean stage1ConflictRankingFix = false
+    /** Stage 0/1 within-protein conflict-ranking fix for competing EC candidates (default on since 3.1.0-dev; --no-stage1-conflict-ranking-fix disables). */
+    boolean stage1ConflictRankingFix = true
     double stage1ConflictStructureWeight = 0.60d
     double stage1ConflictSecondOpinionBonus = 0.05d
     double cgLambda = 1.0d

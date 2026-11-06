@@ -168,7 +168,7 @@ class EvidenceCombinerSpec extends Specification {
         )
     }
 
-    def "conflictRankingFix off is byte-identical to baseline IterativeRefiner output"() {
+    def "conflictRankingFix is on by default; conflictRankingFix false restores the previous unaligned IterativeRefiner output"() {
         given:
         List<EvidenceClaim> claims = [
             ecClaim('p1', 'EC:1.1.1.1', 'clean', EvidenceType.PROTEIN_LM_EMBEDDING, 0.96d),
@@ -176,30 +176,49 @@ class EvidenceCombinerSpec extends Specification {
             ecClaim('p1', 'EC:1.1.1.1', 'deepectransformer', EvidenceType.SEQUENCE_DEEPLEARNING, 0.94d),
             ecClaim('p1', 'EC:2.2.2.2', 'topec', EvidenceType.STRUCTURE_DEEPLEARNING, 0.88d),
         ]
-        def baseCombiner = new EvidenceCombiner()
-        def baseRefiner = new IterativeRefiner(baseCombiner)
-        def baseState = new IntegrationState()
+        def defaultCombiner = new EvidenceCombiner()
+        def defaultRefiner = new IterativeRefiner(defaultCombiner)
+        def defaultState = new IntegrationState()
+
+        def onCombiner = new EvidenceCombiner(conflictRankingFix: true)
+        def onRefiner = new IterativeRefiner(onCombiner)
+        def onState = new IntegrationState()
 
         def offCombiner = new EvidenceCombiner(conflictRankingFix: false)
         def offRefiner = new IterativeRefiner(offCombiner)
         def offState = new IntegrationState()
 
         when:
-        IntegratedAnnotationSet baseOut = baseRefiner.refine(claims, baseState)
+        IntegratedAnnotationSet defaultOut = defaultRefiner.refine(claims, defaultState)
+        IntegratedAnnotationSet onOut = onRefiner.refine(claims, onState)
         IntegratedAnnotationSet offOut = offRefiner.refine(claims, offState)
-        File baseTsv = File.createTempFile('s1c-base-', '.tsv')
-        File offTsv = File.createTempFile('s1c-off-', '.tsv')
-        baseTsv.deleteOnExit()
+        File tmpBase = new File(System.getenv('TMPDIR') ?: '/home/leechuck/tmp')
+        tmpBase.mkdirs()
+        File defaultTsv = File.createTempFile('s1c-default-', '.tsv', tmpBase)
+        File onTsv = File.createTempFile('s1c-on-', '.tsv', tmpBase)
+        File offTsv = File.createTempFile('s1c-off-', '.tsv', tmpBase)
+        defaultTsv.deleteOnExit()
+        onTsv.deleteOnExit()
         offTsv.deleteOnExit()
-        gspa.integration.workflow.IntegrationArtifacts.writeIntegratedOutputTsv(baseOut, baseTsv)
+        gspa.integration.workflow.IntegrationArtifacts.writeIntegratedOutputTsv(defaultOut, defaultTsv)
+        gspa.integration.workflow.IntegrationArtifacts.writeIntegratedOutputTsv(onOut, onTsv)
         gspa.integration.workflow.IntegrationArtifacts.writeIntegratedOutputTsv(offOut, offTsv)
 
         then:
+        defaultCombiner.conflictRankingFix
+        defaultCombiner.stage1ConflictRankingFix
+        defaultRefiner.stage1ConflictRankingFix
+        defaultRefiner.lastConflictAdjustedProteins == 1
+        defaultRefiner.lastConflictAdjustedKeys == 1
+        defaultTsv.bytes == onTsv.bytes
+        defaultOut.provenance['p1|EC|EC:1.1.1.1'].finalProbability > defaultOut.provenance['p1|EC|EC:2.2.2.2'].finalProbability
+        !offCombiner.conflictRankingFix
+        !offRefiner.stage1ConflictRankingFix
         offRefiner.lastConflictAdjustedProteins == 0
         offRefiner.lastConflictAdjustedKeys == 0
-        baseTsv.bytes == offTsv.bytes
-        // Under baseline (flag off), single topec STRUCTURE_DEEPLEARNING (0.75 weight) beats 3 sequence predictors (0.65 weight).
-        baseOut.provenance['p1|EC|EC:2.2.2.2'].finalProbability > baseOut.provenance['p1|EC|EC:1.1.1.1'].finalProbability
+        defaultTsv.bytes != offTsv.bytes
+        // Under off, single topec STRUCTURE_DEEPLEARNING (0.75 weight) beats 3 sequence predictors (0.65 weight).
+        offOut.provenance['p1|EC|EC:2.2.2.2'].finalProbability > offOut.provenance['p1|EC|EC:1.1.1.1'].finalProbability
     }
 
     def "conflictRankingFix on fixes H4 structure-weight inversion and H2+H1 cross-group Noisy-OR inversion while preserving call tier"() {
