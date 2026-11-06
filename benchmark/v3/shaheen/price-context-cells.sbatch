@@ -24,16 +24,17 @@ REPO_ROOT=${REPO_ROOT:?}
 [ -f "$REPO_ROOT/benchmark/v3/price_calibration_context/run_context_cell.py" ] || { echo "REPO_ROOT has no code slice: $REPO_ROOT" >&2; exit 2; }
 
 OUT_ROOT=${OUT_ROOT:-/scratch/project/k10018/gspa-v3/out/price-context-v1}
-RC1_PLAN=${RC1_PLAN:-/scratch/project/k10018/gspa-v3/out/price-production-rc1/collection/plan.json}
+LIVE_INPUTS=${LIVE_INPUTS:-/project/k10018/gspa-v3/live-inputs/price-context-v1}
+RC1_PLAN=${RC1_PLAN:-/project/k10018/gspa-v3/live-inputs/price-production-rc1/collection/plan.json}
 LAYOUT=${LAYOUT:-}                     # default: plan.json "layout"
 REFERENCE=${REFERENCE:-/data/hohndor/gspa-v3/price-production-v1/reference}
-JAR=${JAR:-/scratch/project/k10018/gspa-v3/out/routes-learned-v1/engine/gspa-3.0.0.jar}
+JAR=${JAR:-/project/k10018/gspa-v3/live-inputs/routes-learned-v1/engine/gspa-3.0.0.jar}
 EXPECT_JAR_SHA256=${EXPECT_JAR_SHA256:-08f8b5a132f4f1e5bf458f45b7604b1aa3b94388c96f170682bd2c27f2559c5a}
-MODEL=${MODEL:-/scratch/project/k10018/gspa-v3/out/routes-learned-v1/model_logistic.json}
+MODEL=${MODEL:-/project/k10018/gspa-v3/live-inputs/routes-learned-v1/model_logistic.json}
 MODELS_TAR=${MODELS_TAR:-/scratch/project/k10018/gspa-v3/benchmark-models-v1/batches/batch_000/outputs.tar}
 GSREF=${GSREF:-/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference}
 PATHWAY_GROUPS=${PATHWAY_GROUPS:-/data/hohndor/gspa-v3/cohort-context-modes-v2-inputs/pathway-groups.tsv}
-COHORT_DIR=${COHORT_DIR:-$OUT_ROOT/price-cohort}       # cohort_orthogroups.tsv + cohort_metadata.json (22 genomes)
+COHORT_DIR=${COHORT_DIR:-$LIVE_INPUTS/price-cohort}       # cohort_orthogroups.tsv + cohort_metadata.json (22 genomes)
 MANIFEST=${MANIFEST:-$REPO_ROOT/benchmark/manifests/suite6_price149_manifest.tsv}
 EC_AUDIT=${EC_AUDIT:-$REPO_ROOT/benchmark/v3/results/ec-identity-v1/audit.json}
 PYTHON=${PYTHON:-/project/k10018/sw/envs/gspa-tools/bin/python3.12}
@@ -64,9 +65,11 @@ echo "$EXPECT_JAR_SHA256  $JAR" | sha256sum -c - > "$jobout/jar-check.log"
 
 # Options (binds, env) before the image; every path the engine reads must be bound.
 prefix=("$launcher" exec --no-home --no-mount tmp
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
   --bind "/project/k10018/gspa-v3:$logical_data:ro"
+  --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
   --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
+  --bind "$LIVE_INPUTS:$LIVE_INPUTS:ro"
   --bind "$(dirname "$RC1_PLAN"):$(dirname "$RC1_PLAN"):ro"
   --bind "$(dirname "$JAR"):$(dirname "$JAR"):ro" --bind "$(dirname "$MODEL"):$(dirname "$MODEL"):ro"
   --bind "$REPO_ROOT:$REPO_ROOT:ro"
@@ -117,7 +120,7 @@ if [ "$MODE" = "evaluate" ]; then
     "$REPO_ROOT/benchmark/v3/price_calibration_context/build_context_inputs.py" gap-report \
     --gaps-dir "$EVAL_OUT/gaps" --manifest "$MANIFEST" --reaction-graph "$GSREF/seed_reactions.tsv" --reaction-aliases "$GSREF/seed_Enzyme_Class_Reactions_Aliases_unique.tsv" \
     --currency "$GSREF/diffusion_mets.tsv" --pathway-groups "$PATHWAY_GROUPS" \
-    --cohort-metadata "$OUT_ROOT/inputs/cohort_metadata.json" --out "$EVAL_OUT/gap_report.json" > "$jobout/gap-report.log" 2>&1
+    --cohort-metadata "$LIVE_INPUTS/inputs/cohort_metadata.json" --out "$EVAL_OUT/gap_report.json" > "$jobout/gap-report.log" 2>&1
   tail -n 30 "$jobout/evaluate.log" "$jobout/gap-report.log"
   rm -rf "$work"; date --iso-8601=seconds > "$jobout/finished-at.txt"; exit 0
 fi
@@ -140,7 +143,7 @@ run_cell() {
   "${prefix[@]}" --env "TMPDIR=$cw/tmp" "$IMAGE" "$PYTHON" \
     "$REPO_ROOT/benchmark/v3/price_calibration_context/run_context_cell.py" \
     --plan "$RC1_PLAN" --index "$i" --arms $ARMS --layout "$LAYOUT" --reference "$REFERENCE" --jar "$JAR" \
-    --inputs "$OUT_ROOT/inputs" --orthogroups "$COHORT_DIR/cohort_orthogroups.tsv" --pathway-groups "$PATHWAY_GROUPS" \
+    --inputs "$LIVE_INPUTS/inputs" --orthogroups "$COHORT_DIR/cohort_orthogroups.tsv" --pathway-groups "$PATHWAY_GROUPS" \
     --reaction-graph "$GSREF/seed_reactions.tsv" --reaction-aliases "$GSREF/seed_Enzyme_Class_Reactions_Aliases_unique.tsv" \
     --model "$MODEL" --layout-metadata "$COHORT_DIR/layout_metadata.json" --manifest "$MANIFEST" --heap "$heap" --timeout "$timeout" --scratch "$cw/tmp" \
     --out "$OUT_ROOT/cells" --keep-outputs "$KEEP_OUTPUTS" "${fe[@]}" > "$log/cell.log" 2>&1 || rc=$?

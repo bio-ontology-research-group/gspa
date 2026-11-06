@@ -26,7 +26,8 @@ REPO_ROOT=${REPO_ROOT:?}
 [ -f "$REPO_ROOT/benchmark/v3/row5_masked_context/run_cell.py" ] || { echo "REPO_ROOT has no code slice: $REPO_ROOT" >&2; exit 2; }
 
 OUT_ROOT=${OUT_ROOT:-/scratch/project/k10018/gspa-v3/out/row5-masked-context-v1}
-RC1_PLAN=${RC1_PLAN:-/scratch/project/k10018/gspa-v3/out/price-production-rc1/collection/plan.json}
+LIVE_INPUTS=${LIVE_INPUTS:-/project/k10018/gspa-v3/live-inputs/row5-masked-context-v1}
+RC1_PLAN=${RC1_PLAN:-/project/k10018/gspa-v3/live-inputs/price-production-rc1/collection/plan.json}
 PRICE_LAYOUT=${PRICE_LAYOUT:-}
 COHORT_LAYOUT_DIR=${COHORT_LAYOUT_DIR:-/data/hohndor/gspa-v3/training-cohort/layout}
 COHORT_BATCH_MANIFEST=${COHORT_BATCH_MANIFEST:-/data/hohndor/gspa-v3/training-cohort/batch_manifest.tsv}
@@ -38,17 +39,17 @@ PRICE_SWISSPROT=${PRICE_SWISSPROT:-$REPO_ROOT/benchmark/v3/offgrowth/data/swissp
 COHORT_ORGANISM_METADATA=${COHORT_ORGANISM_METADATA:-/data/hohndor/gspa-v3/cohort-context-modes-v2-inputs/organism-metadata.json}
 COHORT_METADATA=${COHORT_METADATA:-/data/hohndor/gspa-v3/training-cohort/cohort_inputs/cohort_metadata.json}
 COHORT_ORTHOGROUPS=${COHORT_ORTHOGROUPS:-/data/hohndor/gspa-v3/training-cohort/cohort_inputs/cohort_orthogroups.tsv}
-PRICE_COHORT_DIR=${PRICE_COHORT_DIR:-/scratch/project/k10018/gspa-v3/out/price-context-v1/price-cohort}
+PRICE_COHORT_DIR=${PRICE_COHORT_DIR:-/project/k10018/gspa-v3/live-inputs/price-context-v1/price-cohort}
 PRICE_DIAMOND_DIR=${PRICE_DIAMOND_DIR:-/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1/claims}
-COHORT_DIAMOND_DIR=${COHORT_DIAMOND_DIR:-$OUT_ROOT/claims-diamond-cohort}
+COHORT_DIAMOND_DIR=${COHORT_DIAMOND_DIR:-$LIVE_INPUTS/claims-diamond-cohort}
 MODELS_TAR=${MODELS_TAR:-/scratch/project/k10018/gspa-v3/benchmark-models-v1/batches/batch_000/outputs.tar}
 COHORT_MODELS_TAR=${COHORT_MODELS_TAR:-}
 REFERENCE=${REFERENCE:-/data/hohndor/gspa-v3/price-production-v1/reference}
-JAR=${JAR:-/scratch/project/k10018/gspa-v3/out/routes-learned-v1/engine/gspa-3.0.0.jar}
+JAR=${JAR:-/project/k10018/gspa-v3/live-inputs/routes-learned-v1/engine/gspa-3.0.0.jar}
 EXPECT_JAR_SHA256=${EXPECT_JAR_SHA256:-08f8b5a132f4f1e5bf458f45b7604b1aa3b94388c96f170682bd2c27f2559c5a}
-JAR_CTX=${JAR_CTX:-$OUT_ROOT/engine/gspa-3.1.0-dev.jar}
+JAR_CTX=${JAR_CTX:-$LIVE_INPUTS/engine/gspa-3.1.0-dev.jar}
 EXPECT_JAR_CTX_SHA256=${EXPECT_JAR_CTX_SHA256:-bdc44e5f418ce6fbf6c637137f11c167f87dc973d05861ee7f7f758ec73a6122}   # 3.1.0-dev with the EC-namespace repair (first build c51d27d9… ran the pilot only)
-MODEL=${MODEL:-/scratch/project/k10018/gspa-v3/out/routes-learned-v1/model_logistic.json}
+MODEL=${MODEL:-/project/k10018/gspa-v3/live-inputs/routes-learned-v1/model_logistic.json}
 GSREF=${GSREF:-/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference}
 PATHWAY_GROUPS=${PATHWAY_GROUPS:-/data/hohndor/gspa-v3/cohort-context-modes-v2-inputs/pathway-groups.tsv}
 PYTHON=${PYTHON:-/project/k10018/sw/envs/gspa-tools/bin/python3.12}
@@ -83,9 +84,11 @@ fi
 
 # Options (binds, env) before the image; every path the engine reads must be bound.
 prefix=("$launcher" exec --no-home --no-mount tmp
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
   --bind "/project/k10018/gspa-v3:$logical_data:ro"
+  --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
   --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
+  --bind "$LIVE_INPUTS:$LIVE_INPUTS:ro"
   --bind "$(dirname "$RC1_PLAN"):$(dirname "$RC1_PLAN"):ro"
   --bind "$(dirname "$JAR"):$(dirname "$JAR"):ro"
   --bind "$(dirname "$MODEL"):$(dirname "$MODEL"):ro"
@@ -236,7 +239,7 @@ if [ "$MODE" = "evaluate" ]; then
   "${prefix[@]}" --env "TMPDIR=$work/tmp" "$IMAGE" "$PYTHON" \
     "$REPO_ROOT/benchmark/v3/row5_masked_context/evaluate.py" \
     --cells "$CELLS_DIR" \
-    --loci "$OUT_ROOT/registry/loci.json" \
+    --loci "$LIVE_INPUTS/registry/loci.json" \
     --scope "$SCOPE" \
     --window-bp $WINDOW_BP \
     "${cw_flags[@]}" \
@@ -277,7 +280,7 @@ for tok in sys.argv[3:]:
     g = loc["genome"]
     entry = csets[f"{cs}:{g}"]
     print(tok, int(entry["published_claims"]), loc["group"], sep="\t")
-' "$OUT_ROOT/registry/loci.json" "$OUT_ROOT/registry/claim_sets.json" "${cells[@]}")
+' "$LIVE_INPUTS/registry/loci.json" "$LIVE_INPUTS/registry/claim_sets.json" "${cells[@]}")
 
 total=0
 for tok in "${cells[@]}"; do
@@ -311,11 +314,11 @@ run_one_cell() {
   # shellcheck disable=SC2086
   "${prefix[@]}" --env "TMPDIR=$cw/tmp" "$IMAGE" "$PYTHON" \
     "$REPO_ROOT/benchmark/v3/row5_masked_context/run_cell.py" \
-    --loci "$OUT_ROOT/registry/loci.json" \
+    --loci "$LIVE_INPUTS/registry/loci.json" \
     --locus-id "$lid" \
     --claim-set "$cs" \
-    --claim-sets "$OUT_ROOT/registry/claim_sets.json" \
-    --inputs "$OUT_ROOT/inputs" \
+    --claim-sets "$LIVE_INPUTS/registry/claim_sets.json" \
+    --inputs "$LIVE_INPUTS/inputs" \
     "${arms_flag[@]}" \
     --jar "$JAR" \
     --jar-ctx "$JAR_CTX" \

@@ -15,8 +15,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=${REPO_ROOT:-$(cd "$here/../../.." && pwd)}
 OUT_ROOT=${OUT_ROOT:-/scratch/project/k10018/gspa-v3/out/gapfix-regression-v1}
-CONTEXT_PLAN=${CONTEXT_PLAN:-/scratch/project/k10018/gspa-v3/out/price-production-rc1/collection/plan.json}
-CONTRACT_PLAN=${CONTRACT_PLAN:-/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1/plan/plan.json}
+CONTEXT_PLAN=${CONTEXT_PLAN:-/project/k10018/gspa-v3/live-inputs/price-production-rc1/collection/plan.json}
+CONTRACT_PLAN=${CONTRACT_PLAN:-/project/k10018/gspa-v3/live-inputs/price-contract-learned-v1/plan/plan.json}
 PYTHON_BIN=${PYTHON_BIN:-$(command -v python3)}
 CONTEXT_JOBS=${CONTEXT_JOBS:-24}
 CONTRACT_JOBS=${CONTRACT_JOBS:-2}

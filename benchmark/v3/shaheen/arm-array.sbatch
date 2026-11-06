@@ -45,8 +45,12 @@ tar -xf "$data_root/context-resume-v1/supplement.tar" -C "$work/fs"
 tar -xf "$data_root/source-context-full-v1/parent-supplement.tar" -C "$work/fs"
 mkdir -p "$work/fs/home/leechuck/tmp"
 container=(singularity exec --no-home --no-mount tmp --pwd /home/leechuck
- --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
+ --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
  --bind "$data_root:$logical_data:ro" --bind "$out_root:$root"
+ --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
+ --bind "/project/k10018/sw/sqsh/archaea-reference-v1.sqsh:$logical_data/archaea-reference-v1/reference:image-src=/"
+ --bind "/project/k10018/sw/sqsh/wp4-fenced-reference-v1-archaea.sqsh:$logical_data/wp4-fenced-reference-v1/archaea:image-src=/"
+ --bind "/project/k10018/sw/sqsh/wp4-fenced-reference-v1-bacteria.sqsh:$logical_data/wp4-fenced-reference-v1/bacteria:image-src=/"
  --bind "$work/fs/home/leechuck:/home/leechuck"
  --bind "$work/fs/usr/lib/jvm/java-21-openjdk-amd64:/usr/lib/jvm/java-21-openjdk-amd64"
  --env TMPDIR=/home/leechuck/tmp --env JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/home/leechuck/tmp

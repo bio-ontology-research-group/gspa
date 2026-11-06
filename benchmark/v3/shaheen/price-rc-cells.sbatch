@@ -56,8 +56,10 @@ cp "$0" "$jobout/executed.sbatch"
 
 # Host launcher argv up to (excluding) the image. It is recorded verbatim in every execution locator.
 prefix=("$launcher" exec --no-home --no-mount tmp
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
-  --bind "/project/k10018/gspa-v3:$logical_data:ro" --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
+  --bind "/project/k10018/gspa-v3:$logical_data:ro"
+  --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
+  --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
   --bind "$FSROOT/usr/lib/jvm/java-21-openjdk-amd64:/usr/lib/jvm/java-21-openjdk-amd64:ro" --bind "$FSROOT/home/leechuck:/home/leechuck:ro"
   --bind /usr/bin/time:/usr/bin/time:ro
   --env PATH=/usr/lib/jvm/java-21-openjdk-amd64/bin:/usr/bin:/bin --env LC_ALL=C.UTF-8 --env PYTHONDONTWRITEBYTECODE=1

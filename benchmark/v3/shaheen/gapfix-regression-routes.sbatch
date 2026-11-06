@@ -16,10 +16,12 @@ echo "c0376bdf47c7e3f97905918974298fcd2d90bbf903746394348a53f19783484d  $JAR" | 
 module load singularity
 mkdir -p $O/routes/tmp
 singularity exec --no-home --no-mount tmp \
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro \
-  --bind /project/k10018/gspa-v3:/data/hohndor/gspa-v3:ro --bind $O:$O \
-  --bind /scratch/project/k10018/gspa-v3/out/price-contract-learned-v1:/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1:ro \
-  --bind /scratch/project/k10018/gspa-v3/out/price-context-v1:/scratch/project/k10018/gspa-v3/out/price-context-v1:ro \
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/ \
+  --bind /project/k10018/gspa-v3:/data/hohndor/gspa-v3:ro \
+  --bind /project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference:image-src=/ \
+  --bind $O:$O \
+  --bind /project/k10018/gspa-v3/live-inputs/price-contract-learned-v1:/project/k10018/gspa-v3/live-inputs/price-contract-learned-v1:ro \
+  --bind /project/k10018/gspa-v3/live-inputs/price-context-v1:/project/k10018/gspa-v3/live-inputs/price-context-v1:ro \
   --bind $FSROOT/usr/lib/jvm/java-21-openjdk-amd64:/usr/lib/jvm/java-21-openjdk-amd64:ro \
   --env PATH=/usr/lib/jvm/java-21-openjdk-amd64/bin:/usr/bin:/bin --env LC_ALL=C.UTF-8 --env TMPDIR=$O/routes/tmp \
   $IMAGE $PY $O/code/routes_check.py $JAR $O/routes ${CELLS:-0,1} > $O/routes/routes.log 2>&1

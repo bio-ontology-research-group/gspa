@@ -30,14 +30,14 @@ REPO_ROOT=${REPO_ROOT:?}
 [ -f "$REPO_ROOT/benchmark/v3/operon_regression/run_cell.py" ] || { echo "REPO_ROOT has no code slice: $REPO_ROOT" >&2; exit 2; }
 
 OUT_ROOT=${OUT_ROOT:-/scratch/project/k10018/gspa-v3/out/operon-regression-v1}
-CTX_ROOT=${CTX_ROOT:-/scratch/project/k10018/gspa-v3/out/price-context-v1}
-CONTRACT_ROOT=${CONTRACT_ROOT:-/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1}
-ROW5_ROOT=${ROW5_ROOT:-/scratch/project/k10018/gspa-v3/out/row5-masked-context-v1}
-ROUTES_COHORT_DIR=${ROUTES_COHORT_DIR:-/scratch/project/k10018/gspa-v3/out/routes-closure-v1/cohort18}
-GOBOOST_CELLS_DIR=${GOBOOST_CELLS_DIR:-/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells}
+CTX_ROOT=${CTX_ROOT:-/project/k10018/gspa-v3/live-inputs/price-context-v1}
+CONTRACT_ROOT=${CONTRACT_ROOT:-/project/k10018/gspa-v3/live-inputs/price-contract-learned-v1}
+ROW5_ROOT=${ROW5_ROOT:-/project/k10018/gspa-v3/live-inputs/row5-masked-context-v1}
+ROUTES_COHORT_DIR=${ROUTES_COHORT_DIR:-/project/k10018/gspa-v3/live-inputs/routes-closure-v1/cohort18}
+GOBOOST_CELLS_DIR=${GOBOOST_CELLS_DIR:-/project/k10018/gspa-v3/live-inputs/gapfix-go-boost-v1/main/cells}
 
 SOURCE=${SOURCE:-context}
-CONTEXT_PLAN=${CONTEXT_PLAN:-/scratch/project/k10018/gspa-v3/out/price-production-rc1/collection/plan.json}
+CONTEXT_PLAN=${CONTEXT_PLAN:-/project/k10018/gspa-v3/live-inputs/price-production-rc1/collection/plan.json}
 CONTRACT_PLAN=${CONTRACT_PLAN:-$CONTRACT_ROOT/plan/plan.json}
 LAYOUT=${LAYOUT:-}
 REFERENCE=${REFERENCE:-/data/hohndor/gspa-v3/price-production-v1/reference}
@@ -47,7 +47,7 @@ EXPECT_JAR_SHA256=${EXPECT_JAR_SHA256:?EXPECT_JAR_SHA256 required}
 BASE_JAR=${BASE_JAR:-$OUT_ROOT/engine/gspa-3.1.0-base.jar}
 EXPECT_BASE_JAR_SHA256=${EXPECT_BASE_JAR_SHA256:?EXPECT_BASE_JAR_SHA256 required}
 
-MODEL=${MODEL:-/scratch/project/k10018/gspa-v3/out/routes-learned-v1/model_logistic.json}
+MODEL=${MODEL:-/project/k10018/gspa-v3/live-inputs/routes-learned-v1/model_logistic.json}
 MODEL_GBDT=${MODEL_GBDT:-$CONTRACT_ROOT/models/model_gbdt.json}
 GSREF=${GSREF:-/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference}
 PATHWAY_GROUPS=${PATHWAY_GROUPS:-/data/hohndor/gspa-v3/cohort-context-modes-v2-inputs/pathway-groups.tsv}
@@ -99,8 +99,9 @@ echo "$EXPECT_BASE_JAR_SHA256  $BASE_JAR" | sha256sum -c - >> "$jobout/jar-check
 
 # Options (binds, env) before the image; every path the engine reads must be bound.
 prefix=("$launcher" exec --no-home --no-mount tmp
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
   --bind "/project/k10018/gspa-v3:$logical_data:ro"
+  --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
   --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
   --bind "$CTX_ROOT:$CTX_ROOT:ro"
   --bind "$CONTRACT_ROOT:$CONTRACT_ROOT:ro"

@@ -19,8 +19,8 @@ OUT=${OUT:-/scratch/project/k10018/gspa-v3/out/gapfix-default-on-v1}
 SRC=/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells/$CELL
 FSROOT=/scratch/project/k10018/gspa-v3/shared/arm-fs-d04c9e11ee64db47
 IMAGE=/project/k10018/sw/images/debian-trixie
-CTX_ROOT=/scratch/project/k10018/gspa-v3/out/price-context-v1
-CONTRACT_ROOT=/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1
+CTX_ROOT=/project/k10018/gspa-v3/live-inputs/price-context-v1
+CONTRACT_ROOT=/project/k10018/gspa-v3/live-inputs/price-contract-learned-v1
 echo "$EXPECT_JAR_SHA256  $JAR" | sha256sum -c -
 unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
 module load singularity
@@ -47,7 +47,9 @@ EOF
   printf '%s\n' "$args" > "$run/args.txt"
   eval "set -- $args"
   "$launcher" exec --no-home --no-mount tmp \
-    --bind "/project/k10018/gspa-v3:/data/hohndor/gspa-v3:ro" --bind "$run:$run" --bind "$CTX_ROOT:$CTX_ROOT:ro" \
+    --bind "/project/k10018/gspa-v3:/data/hohndor/gspa-v3:ro" \
+    --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference:image-src=/" \
+    --bind "$run:$run" --bind "$CTX_ROOT:$CTX_ROOT:ro" \
     --bind "$CONTRACT_ROOT:$CONTRACT_ROOT:ro" --bind "$(dirname "$JAR"):$(dirname "$JAR"):ro" \
     --bind "$FSROOT/usr/lib/jvm/java-21-openjdk-amd64:/usr/lib/jvm/java-21-openjdk-amd64:ro" \
     --bind /usr/bin/time:/usr/bin/time:ro \

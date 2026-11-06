@@ -44,6 +44,7 @@ tar -xzf "$input_root/source.tar.gz" -C "$work/home-tmp/wp5-source"
 ( cd "$work/home-tmp/wp5-source" && sha256sum -c "$input_root/source.sha256" > "$jobout/source-check.log" )
 container=(singularity exec --no-home --no-mount tmp --pwd "$root"
  --bind "$data_root:$logical_data:ro" --bind "$out_root:$root"
+ --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
  --bind "$fsroot/home/leechuck:/home/leechuck:ro" --bind "$work/home-tmp:/home/leechuck/tmp/arm-tmp"
  --env TMPDIR=/home/leechuck/tmp/arm-tmp --env LC_ALL=C.UTF-8 --env PYTHONDONTWRITEBYTECODE=1 --env XDG_CACHE_HOME=/home/leechuck/tmp/arm-tmp/.cache --env XDG_CONFIG_HOME=/home/leechuck/tmp/arm-tmp/.config --env XDG_DATA_HOME=/home/leechuck/tmp/arm-tmp/.local/share --env MPLCONFIGDIR=/home/leechuck/tmp/arm-tmp/.mpl
  --env OMP_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1 --env MKL_NUM_THREADS=1

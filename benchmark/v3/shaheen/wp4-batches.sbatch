@@ -49,6 +49,10 @@ zstd -dc "$data_root/observed-gap-context-modes-v1-relocation/package.tar.zst" |
 mkdir -p "$work/fs/home/leechuck/tmp" "$work/fs$repo"
 container=(singularity exec --no-home --no-mount tmp --pwd "$repo"
  --bind "$data_root:$L:ro" --bind "$search_out:$L/wp4-search-v1:ro" --bind "$out_root:$root"
+ --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$L/gapsmith-reference-bacteria-v1/reference:image-src=/"
+ --bind "/project/k10018/sw/sqsh/archaea-reference-v1.sqsh:$L/archaea-reference-v1/reference:image-src=/"
+ --bind "/project/k10018/sw/sqsh/wp4-fenced-reference-v1-archaea.sqsh:$L/wp4-fenced-reference-v1/archaea:image-src=/"
+ --bind "/project/k10018/sw/sqsh/wp4-fenced-reference-v1-bacteria.sqsh:$L/wp4-fenced-reference-v1/bacteria:image-src=/"
  --bind "$work/fs/home/leechuck:/home/leechuck" --bind "$code:$repo:ro"
  --env TMPDIR=/home/leechuck/tmp --env LC_ALL=C.UTF-8 --env PYTHONDONTWRITEBYTECODE=1
  --env XDG_CONFIG_HOME=/home/leechuck/.config --env XDG_CACHE_HOME=/home/leechuck/.cache --env XDG_DATA_HOME=/home/leechuck/.local/share

@@ -19,7 +19,7 @@ OUT=/scratch/project/k10018/gspa-v3/out/gapfix-speed-v1
 SB=$V1/code/benchmark/v3/shaheen/gapfix-regression.sbatch
 EXCL=nid00022,nid00497,nid01033
 common="--account=k10018 --partition=workq --nodes=1 --exclusive --exclude=$EXCL --no-requeue"
-envs="REPO_ROOT=$V1/code CONTEXT_PLAN=/scratch/project/k10018/gspa-v3/out/price-production-rc1/collection/plan.json EXPECT_JAR_SHA256=$SHA ARMS='off on' MODE=cells SOURCE=context"
+envs="REPO_ROOT=$V1/code CONTEXT_PLAN=/project/k10018/gspa-v3/live-inputs/price-production-rc1/collection/plan.json EXPECT_JAR_SHA256=$SHA ARMS='off on' MODE=cells SOURCE=context"
 run() { if [ "${SUBMIT:-0}" = 1 ]; then eval "$1"; else echo "$1"; fi; }
 
 if [ "$PART" = main ] || [ "$PART" = all ]; then

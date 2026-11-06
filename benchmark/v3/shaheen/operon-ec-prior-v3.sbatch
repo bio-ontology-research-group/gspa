@@ -19,7 +19,7 @@ REPO_ROOT=${REPO_ROOT:?REPO_ROOT (code slice) must be passed explicitly}
 OUT_ROOT=${OUT_ROOT:-/scratch/project/k10018/gspa-v3/out/operon-ec-prior-v3}
 V1_ROOT=${V1_ROOT:-/scratch/project/k10018/gspa-v3/out/operon-ec-prior-v1}
 V2_ROOT=${V2_ROOT:-/scratch/project/k10018/gspa-v3/out/operon-ec-prior-v2}
-ROW5=${ROW5:-/scratch/project/k10018/gspa-v3/out/row5-masked-context-v1}
+ROW5=${ROW5:-/project/k10018/gspa-v3/live-inputs/row5-masked-context-v1}
 CLAIM_SETS=${CLAIM_SETS:-$ROW5/registry/claim_sets.json}
 REGISTRY=${REGISTRY:-$V1_ROOT/registry/loci.json}
 OBS=${OBS:-$V1_ROOT/inputs/observations}
@@ -28,7 +28,7 @@ REFERENCE=${REFERENCE:-/data/hohndor/gspa-v3/price-production-v1/reference}
 GSREF=${GSREF:-/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference}
 JAR=${JAR:-$OUT_ROOT/engine/gspa-3.1.0-dev-operon-v2.jar}
 EXPECT_JAR_SHA256=${EXPECT_JAR_SHA256:-}
-PRICE_COHORT_DIR=${PRICE_COHORT_DIR:-/scratch/project/k10018/gspa-v3/out/price-context-v1/price-cohort}
+PRICE_COHORT_DIR=${PRICE_COHORT_DIR:-/project/k10018/gspa-v3/live-inputs/price-context-v1/price-cohort}
 PRICE_DIAMOND_DIR=${PRICE_DIAMOND_DIR:-/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1/claims}
 PYTHON=${PYTHON:-/project/k10018/sw/envs/gspa-tools/bin/python3.12}
 FSROOT=${FSROOT:-/scratch/project/k10018/gspa-v3/shared/arm-fs-d04c9e11ee64db47}
@@ -53,8 +53,9 @@ if [ "$MODE" = tasks ]; then
 fi
 
 prefix=("$launcher" exec --no-home --no-mount tmp
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
   --bind "/project/k10018/gspa-v3:$logical_data:ro"
+  --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
   --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
   --bind "$V1_ROOT:$V1_ROOT:ro"
   --bind "$V2_ROOT:$V2_ROOT:ro"

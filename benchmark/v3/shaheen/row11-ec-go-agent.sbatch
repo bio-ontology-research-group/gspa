@@ -29,8 +29,8 @@ if [ -z "${EXPECT_JAR_SHA256:-}" ]; then
 fi
 
 OUT_ROOT=${OUT_ROOT:-/scratch/project/k10018/gspa-v3/out/row11-ec-go-agent-v1}
-CONTRACT_ROOT=${CONTRACT_ROOT:-/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1}
-CTX_ROOT=${CTX_ROOT:-/scratch/project/k10018/gspa-v3/out/price-context-v1}
+CONTRACT_ROOT=${CONTRACT_ROOT:-/project/k10018/gspa-v3/live-inputs/price-contract-learned-v1}
+CTX_ROOT=${CTX_ROOT:-/project/k10018/gspa-v3/live-inputs/price-context-v1}
 RC1_PLAN=${RC1_PLAN:-$CONTRACT_ROOT/plan/plan.json}
 PARTS_ROOT=${PARTS_ROOT:-/data/hohndor/gspa-v3/price-full-matrix-v2/parts}
 PREDICTORS=${PREDICTORS:-clean dpz enzbert graphec mapred topec}
@@ -70,8 +70,9 @@ sha256sum "$MODEL_GBDT" >> "$jobout/jar-check.log"
 
 # Options (binds, env) before the image; every path the engine reads must be bound.
 prefix=("$launcher" exec --no-home --no-mount tmp
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
   --bind "/project/k10018/gspa-v3:$logical_data:ro"
+  --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
   --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
   --bind "$(dirname "$JAR"):$(dirname "$JAR"):ro"
   --bind "$EXTRA_ROOT:$EXTRA_ROOT:ro"

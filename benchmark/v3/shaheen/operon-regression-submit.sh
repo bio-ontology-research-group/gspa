@@ -34,8 +34,8 @@ SSH_HOST=${SSH_HOST:-k10018@shaheen.hpc.kaust.edu.sa}
 
 common="--account=k10018 --partition=workq --nodes=1 --exclusive --exclude=$EXCL --no-requeue"
 base_envs="REPO_ROOT=$REPO_ROOT EXPECT_JAR_SHA256=$SHA EXPECT_BASE_JAR_SHA256=$BASE_SHA JAR=$JAR BASE_JAR=$BASE_JAR"
-envs="$base_envs CONTEXT_PLAN=/scratch/project/k10018/gspa-v3/out/price-production-rc1/collection/plan.json ARMS='rel off on' MODE=cells SOURCE=context"
-tenvs="$base_envs CONTEXT_PLAN=/scratch/project/k10018/gspa-v3/out/price-production-rc1/collection/plan.json ARMS='off on' MODE=cells SOURCE=context"
+envs="$base_envs CONTEXT_PLAN=/project/k10018/gspa-v3/live-inputs/price-production-rc1/collection/plan.json ARMS='rel off on' MODE=cells SOURCE=context"
+tenvs="$base_envs CONTEXT_PLAN=/project/k10018/gspa-v3/live-inputs/price-production-rc1/collection/plan.json ARMS='off on' MODE=cells SOURCE=context"
 
 run() {
   if [ "${SUBMIT:-0}" = 1 ]; then
@@ -74,7 +74,7 @@ fi
 
 if [ "$PART" = contract ] || [ "$PART" = all ]; then
   o=$OUT/main
-  cenvs="$base_envs CONTRACT_PLAN=/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1/plan/plan.json ARMS='rel off on' MODE=cells SOURCE=contract"
+  cenvs="$base_envs CONTRACT_PLAN=/project/k10018/gspa-v3/live-inputs/price-contract-learned-v1/plan/plan.json ARMS='rel off on' MODE=cells SOURCE=contract"
   for s in 0 11; do
     cells=$(seq -s, $s $((s + 10)))
     run "env $cenvs OUT_ROOT=$o PROTEIN_IDS=$o/protein_ids.json CELLS=$cells sbatch --parsable $common --time=06:00:00 --job-name=gspa-opreg-contract-$s --output=$o/slurm/contract-$s-%j.log $SB"

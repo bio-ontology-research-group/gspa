@@ -155,9 +155,11 @@ cp "$SCRIPT_PATH" "$jobout/executed.sbatch"
 # Host launcher argv up to (excluding) the image. Binds /project/k10018/sw/envs/gspa-v3 for --fba-python-bin
 # and enforces single-threaded BLAS inside the container.
 prefix=("$launcher" exec --no-home --no-mount tmp
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
-  --bind /project/k10018/sw/envs/gspa-v3:/project/k10018/sw/envs/gspa-v3:ro
-  --bind "/project/k10018/gspa-v3:$logical_data:ro" --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
+  --bind /project/k10018/sw/sqsh/gspa-v3.sqsh:/project/k10018/sw/envs/gspa-v3:image-src=/
+  --bind "/project/k10018/gspa-v3:$logical_data:ro"
+  --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
+  --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
   --bind "$FSROOT/usr/lib/jvm/java-21-openjdk-amd64:/usr/lib/jvm/java-21-openjdk-amd64:ro"
   --bind "$FSROOT/home/leechuck:/home/leechuck:ro"
   --bind /usr/bin/time:/usr/bin/time:ro

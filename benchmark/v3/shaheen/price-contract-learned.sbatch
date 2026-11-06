@@ -23,14 +23,15 @@ REPO_ROOT=${REPO_ROOT:?}
 [ -f "$REPO_ROOT/benchmark/v3/price_contract_learned/run_cell.py" ] || { echo "REPO_ROOT has no code slice: $REPO_ROOT" >&2; exit 2; }
 
 OUT_ROOT=${OUT_ROOT:-/scratch/project/k10018/gspa-v3/out/price-contract-learned-v1}
-CTX_ROOT=${CTX_ROOT:-/scratch/project/k10018/gspa-v3/out/price-context-v1}
-RC1_PLAN=${RC1_PLAN:-$OUT_ROOT/plan/plan.json}
+LIVE_INPUTS=${LIVE_INPUTS:-/project/k10018/gspa-v3/live-inputs/price-contract-learned-v1}
+CTX_ROOT=${CTX_ROOT:-/project/k10018/gspa-v3/live-inputs/price-context-v1}
+RC1_PLAN=${RC1_PLAN:-$LIVE_INPUTS/plan/plan.json}
 LAYOUT=${LAYOUT:-}                     # default: plan.json "layout"
 REFERENCE=${REFERENCE:-/data/hohndor/gspa-v3/price-production-v1/reference}
-JAR=${JAR:-/scratch/project/k10018/gspa-v3/out/routes-learned-v1/engine/gspa-3.0.0.jar}
+JAR=${JAR:-/project/k10018/gspa-v3/live-inputs/routes-learned-v1/engine/gspa-3.0.0.jar}
 EXPECT_JAR_SHA256=${EXPECT_JAR_SHA256:-08f8b5a132f4f1e5bf458f45b7604b1aa3b94388c96f170682bd2c27f2559c5a}
-MODEL=${MODEL:-$OUT_ROOT/models/model_logistic.json}
-MODEL_GBDT=${MODEL_GBDT:-$OUT_ROOT/models/model_gbdt.json}
+MODEL=${MODEL:-$LIVE_INPUTS/models/model_logistic.json}
+MODEL_GBDT=${MODEL_GBDT:-$LIVE_INPUTS/models/model_gbdt.json}
 EXPECT_MODEL_SHA256=${EXPECT_MODEL_SHA256:-c9df93d60e7b290b7562fb8f0b25f69f72ecea5edcb9b17492251dfd1cd5512c}
 GSREF=${GSREF:-/data/hohndor/gspa-v3/gapsmith-reference-bacteria-v1/reference}
 PATHWAY_GROUPS=${PATHWAY_GROUPS:-/data/hohndor/gspa-v3/cohort-context-modes-v2-inputs/pathway-groups.tsv}
@@ -63,9 +64,11 @@ sha256sum "$MODEL_GBDT" "$RC1_PLAN" >> "$jobout/jar-check.log"
 
 # Options (binds, env) before the image; every path the engine reads must be bound.
 prefix=("$launcher" exec --no-home --no-mount tmp
-  --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
+  --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
   --bind "/project/k10018/gspa-v3:$logical_data:ro"
+  --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
   --bind "$OUT_ROOT:$OUT_ROOT" --bind "$work:$work"
+  --bind "$LIVE_INPUTS:$LIVE_INPUTS:ro"
   --bind "$(dirname "$RC1_PLAN"):$(dirname "$RC1_PLAN"):ro"
   --bind "$(dirname "$JAR"):$(dirname "$JAR"):ro"
   --bind "$CTX_ROOT/inputs:$CTX_ROOT/inputs:ro" --bind "$COHORT_DIR:$COHORT_DIR:ro"
@@ -96,9 +99,9 @@ if [ "$MODE" = "anomalies" ]; then
   # Production anomaly extractor, unchanged code (run_price_anomalies.run): arms stage1, learned_logistic, learned_gbdt.
   "${prefix[@]}" --env "TMPDIR=$work/tmp" --env "JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=$work/tmp" "$IMAGE" "$PYTHON" \
     "$REPO_ROOT/benchmark/v3/price_contract_learned/run_anomalies.py" \
-    --out "$OUT_ROOT/anomalies" --parts "$OUT_ROOT/parts" --layouts "$LAYOUT" \
+    --out "$OUT_ROOT/anomalies" --parts "$LIVE_INPUTS/parts" --layouts "$LAYOUT" \
     --cohort-metadata "$COHORT_DIR/cohort_metadata.json" --jar "$JAR" --reference "$REFERENCE" \
-    --models "$OUT_ROOT/models" --batch-threads "${BATCH_THREADS:-8}" --heap "${ANOMALY_HEAP:-48g}" > "$jobout/anomalies.log" 2>&1 || { tail -n 40 "$jobout/anomalies.log"; exit 1; }
+    --models "$LIVE_INPUTS/models" --batch-threads "${BATCH_THREADS:-8}" --heap "${ANOMALY_HEAP:-48g}" > "$jobout/anomalies.log" 2>&1 || { tail -n 40 "$jobout/anomalies.log"; exit 1; }
   tail -n 20 "$jobout/anomalies.log"
   rm -rf "$work"; date --iso-8601=seconds > "$jobout/finished-at.txt"; exit 0
 fi

@@ -50,8 +50,10 @@ run_one() {   # $1 = task label, $2 = arm id or "final"
     singularity --version > "$jobout/singularity-version.txt"
     cp "$out_root/jobs/$SLURM_JOB_ID-source-check.log" "$jobout/source-check.log"
     container=(singularity exec --no-home --no-mount tmp --pwd "$logical_source"
-     --bind /project/k10018/sw/envs/gspa-tools:/project/k10018/sw/envs/gspa-tools:ro
+     --bind /project/k10018/sw/sqsh/gspa-tools.sqsh:/project/k10018/sw/envs/gspa-tools:image-src=/
      --bind "$data_root:$logical_data:ro" --bind "$out_root:$root"
+     --bind "/project/k10018/sw/sqsh/gapsmith-reference-bacteria-v1.sqsh:$logical_data/gapsmith-reference-bacteria-v1/reference:image-src=/"
+     --bind "/project/k10018/sw/sqsh/archaea-reference-v1.sqsh:$logical_data/archaea-reference-v1/reference:image-src=/"
      --bind "$workbase/fs/home/leechuck:/home/leechuck:ro" --bind "$work/home-tmp:/home/leechuck/tmp/arm-tmp" --bind "$jobout:/home/leechuck/tmp/arm-tmp/jobout" --bind "$shared:$logical_results"
      --bind "$workbase/fs/usr/lib/jvm/java-21-openjdk-amd64:/usr/lib/jvm/java-21-openjdk-amd64:ro"
      --env TMPDIR=/home/leechuck/tmp/arm-tmp --env JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/home/leechuck/tmp/arm-tmp --env PYTHONDONTWRITEBYTECODE=1

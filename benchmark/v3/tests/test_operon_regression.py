@@ -1026,7 +1026,7 @@ class OperonRegressionTest(unittest.TestCase):
         self.assertIn('#SBATCH --exclude=nid00022,nid00497,nid01033', sbatch_main)
         self.assertIn('EXPECT_BASE_JAR_SHA256', sbatch_main)
         self.assertIn('MODE" = "goboost-identity"', sbatch_main)
-        self.assertIn('/scratch/project/k10018/gspa-v3/out/gapfix-go-boost-v1/main/cells', sbatch_main)
+        self.assertIn('/project/k10018/gspa-v3/live-inputs/gapfix-go-boost-v1/main/cells', sbatch_main)
         self.assertIn('$OUT_ROOT/evaluation/goboost-identity', sbatch_main)
         self.assertNotIn('gapfix-regression', sbatch_main.lower())
         self.assertNotIn('gapfix', sbatch_routes.lower())
