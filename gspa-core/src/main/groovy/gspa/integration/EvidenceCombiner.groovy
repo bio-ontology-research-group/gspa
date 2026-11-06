@@ -34,11 +34,46 @@ class EvidenceCombiner {
      */
     double secondOpinionBonus = 0.0
 
+    /**
+     * Enable within-protein EC conflict-ranking alignment (Stage 0/1 repair; default false).
+     * When enabled, competing EC candidates on a protein with multi-predictor deep-learning
+     * evidence have their Stage-0 likelihoods aligned to the unified deep-learning conflict-ranking
+     * score {@link #computeConflictRankingScore(List)} without crossing the 0.5 call threshold.
+     */
+    boolean conflictRankingFix = false
+
+    /**
+     * Reliability weight for {@link EvidenceType#STRUCTURE_DEEPLEARNING} inside the unified
+     * deep-learning conflict-ranking group when {@link #conflictRankingFix} is enabled (default 0.60).
+     */
+    double conflictStructureWeight = 0.60d
+
+    /**
+     * Distinct-source second-opinion bonus inside the unified deep-learning conflict-ranking group
+     * when {@link #conflictRankingFix} is enabled (default 0.05).
+     */
+    double conflictSecondOpinionBonus = 0.05d
+
     /** Per-evidence-type reliability weights in [0, 1]. */
     Map<EvidenceType, Double> reliability
 
-    EvidenceCombiner(Map<EvidenceType, Double> reliability = null) {
-        this.reliability = reliability ?: defaultReliability()
+    EvidenceCombiner() {
+        this.reliability = defaultReliability()
+    }
+
+    EvidenceCombiner(Map<EvidenceType, Double> reliability) {
+        if (reliability != null && reliability.keySet().any { !(it instanceof EvidenceType) }) {
+            this.reliability = defaultReliability()
+            reliability.each { k, v ->
+                if (k instanceof EvidenceType) {
+                    this.reliability[k] = (v as Number).doubleValue()
+                } else {
+                    this.setProperty(String.valueOf(k), v)
+                }
+            }
+        } else {
+            this.reliability = reliability ?: defaultReliability()
+        }
     }
 
     /**
@@ -146,5 +181,251 @@ class EvidenceCombiner {
             return dbA != dbB
         }
         return false
+    }
+
+    /**
+     * True when {@code type} is a deep-learning or protein language-model evidence type
+     * that participates in the unified deep-learning conflict-ranking group.
+     */
+    static boolean isDeepLearningEvidenceType(EvidenceType type) {
+        type == EvidenceType.SEQUENCE_DEEPLEARNING ||
+            type == EvidenceType.PROTEIN_LM_EMBEDDING ||
+            type == EvidenceType.STRUCTURE_DEEPLEARNING
+    }
+
+    /**
+     * Compute the unified conflict-ranking probability score {@code S_rank(p, f)} for a
+     * candidate's claims. Places {@link EvidenceType#SEQUENCE_DEEPLEARNING},
+     * {@link EvidenceType#PROTEIN_LM_EMBEDDING}, and {@link EvidenceType#STRUCTURE_DEEPLEARNING}
+     * into one unified group with reliability weight {@link #conflictStructureWeight} on
+     * {@code STRUCTURE_DEEPLEARNING} and distinct-source second-opinion bonus
+     * {@link #conflictSecondOpinionBonus}. Non-DL groups combine as in {@link #combineLikelihood}.
+     */
+    double computeConflictRankingScore(List<EvidenceClaim> claimsForSameFunction) {
+        if (claimsForSameFunction == null || claimsForSameFunction.isEmpty()) {
+            return 1.0e-6d
+        }
+        List<EvidenceClaim> dlClaims = new ArrayList<>()
+        Map<String, List<EvidenceClaim>> otherGroups = new LinkedHashMap<>()
+        for (EvidenceClaim c : claimsForSameFunction) {
+            if (!c.hasFunctionalScore()) continue
+            if (isDeepLearningEvidenceType(c.evidenceType)) {
+                dlClaims.add(c)
+            } else {
+                String g = c.evidenceType.correlationGroup()
+                otherGroups.computeIfAbsent(g, { k -> new ArrayList<EvidenceClaim>() }).add(c)
+            }
+        }
+        if (dlClaims.isEmpty() && otherGroups.isEmpty()) {
+            return 1.0e-6d
+        }
+
+        double oneMinusProd = 1.0d
+        if (!dlClaims.isEmpty()) {
+            EvidenceClaim best = null
+            double bestScore = -1.0d
+            for (EvidenceClaim c : dlClaims) {
+                double w = c.evidenceType == EvidenceType.STRUCTURE_DEEPLEARNING ?
+                    conflictStructureWeight : reliability.getOrDefault(c.evidenceType, 0.65d)
+                double s = w * c.calibratedProb
+                if (s > bestScore) {
+                    bestScore = s
+                    best = c
+                }
+            }
+            double secondBestScore = -1.0d
+            for (EvidenceClaim c : dlClaims) {
+                if (c.is(best) || !distinctDatabases(best, c)) continue
+                double w = c.evidenceType == EvidenceType.STRUCTURE_DEEPLEARNING ?
+                    conflictStructureWeight : reliability.getOrDefault(c.evidenceType, 0.65d)
+                double s = w * c.calibratedProb
+                if (s > secondBestScore) {
+                    secondBestScore = s
+                }
+            }
+            double p = bestScore
+            if (conflictSecondOpinionBonus > 0.0d && secondBestScore > 0.0d) {
+                p += conflictSecondOpinionBonus * secondBestScore
+            }
+            p = Math.min(0.999d, Math.max(0.001d, p))
+            oneMinusProd *= (1.0d - p)
+        }
+
+        for (Map.Entry<String, List<EvidenceClaim>> entry : otherGroups.entrySet()) {
+            EvidenceClaim best = null
+            double bestScore = -1.0d
+            EvidenceClaim secondBest = null
+            double secondBestScore = -1.0d
+            for (EvidenceClaim c : entry.value) {
+                double w = reliability.getOrDefault(c.evidenceType, 0.5d)
+                double s = w * c.calibratedProb
+                if (s > bestScore) {
+                    secondBest = best
+                    secondBestScore = bestScore
+                    best = c
+                    bestScore = s
+                } else if (s > secondBestScore) {
+                    secondBest = c
+                    secondBestScore = s
+                }
+            }
+            double p = bestScore
+            if (secondOpinionBonus > 0.0d && secondBest != null && distinctDatabases(best, secondBest)) {
+                p += secondOpinionBonus * secondBestScore
+            }
+            p = Math.min(0.999d, Math.max(0.001d, p))
+            oneMinusProd *= (1.0d - p)
+        }
+
+        double pPost = 1.0d - oneMinusProd
+        Math.min(0.999999d, Math.max(1.0e-6d, pPost))
+    }
+
+    /**
+     * Align Stage-0 likelihoods of competing {@link gspa.model.AnnotationType#EC} candidates
+     * on the same protein to their within-protein {@link #computeConflictRankingScore(List)}
+     * ordering, separately within the called tier ({@code L_0 >= 0}, {@code p_0 >= 0.5}) and
+     * uncalled tier ({@code L_0 < 0}, {@code p_0 < 0.5}) so no candidate ever crosses the
+     * {@code 0.5} call threshold. Only proteins with at least two competing EC candidates and
+     * multi-predictor or multi-type deep-learning evidence are eligible; single-predictor runs
+     * are untouched.
+     *
+     * @return summary counts {@code [adjustedProteins: int, adjustedKeys: int]}
+     */
+    Map<String, Integer> alignProteinConflictLikelihoods(
+            Map<String, List<EvidenceClaim>> byKey,
+            Map<String, Double> likelihood) {
+        if (!conflictRankingFix || byKey == null || likelihood == null || byKey.isEmpty()) {
+            return [adjustedProteins: 0, adjustedKeys: 0]
+        }
+
+        Map<String, List<String>> ecKeysByProtein = new LinkedHashMap<>()
+        for (Map.Entry<String, List<EvidenceClaim>> entry : byKey.entrySet()) {
+            List<EvidenceClaim> claims = entry.value
+            if (claims == null || claims.isEmpty()) continue
+            EvidenceClaim first = claims.first()
+            if (first.functionType != gspa.model.AnnotationType.EC) continue
+            ecKeysByProtein.computeIfAbsent(first.proteinId, { k -> new ArrayList<String>() }).add(entry.key)
+        }
+
+        int adjustedProteins = 0
+        int adjustedKeys = 0
+
+        for (Map.Entry<String, List<String>> pEntry : ecKeysByProtein.entrySet()) {
+            List<String> keys = pEntry.value
+            if (keys.size() < 2) continue
+
+            Set<String> sources = new LinkedHashSet<>()
+            Set<EvidenceType> dlTypes = EnumSet.noneOf(EvidenceType)
+            for (String k : keys) {
+                for (EvidenceClaim c : byKey.get(k)) {
+                    if (!c.hasFunctionalScore()) continue
+                    if (c.source) sources.add(c.source)
+                    if (isDeepLearningEvidenceType(c.evidenceType)) {
+                        dlTypes.add(c.evidenceType)
+                    }
+                }
+            }
+            if (dlTypes.isEmpty() || (sources.size() < 2 && dlTypes.size() < 2)) {
+                continue
+            }
+
+            List<String> called = new ArrayList<>()
+            List<String> uncalled = new ArrayList<>()
+            for (String k : keys) {
+                double l0 = likelihood.getOrDefault(k, lMin)
+                if (l0 >= 0.0d) called.add(k)
+                else uncalled.add(k)
+            }
+
+            boolean proteinChanged = false
+            for (int t = 0; t < 2; t++) {
+                List<String> tier = (t == 0) ? called : uncalled
+                if (tier.size() < 2) continue
+                double pFloor = (t == 0) ? 0.5d : 1.0e-4d
+
+                Map<String, Double> sRankMap = new LinkedHashMap<>()
+                Map<String, Double> rawMaxMap = new LinkedHashMap<>()
+                Map<String, Double> pOrigMap = new LinkedHashMap<>()
+                Map<String, String> cleanEcMap = new LinkedHashMap<>()
+
+                for (String k : tier) {
+                    List<EvidenceClaim> cList = byKey.get(k)
+                    sRankMap.put(k, computeConflictRankingScore(cList))
+                    double rMax = 0.0d
+                    for (EvidenceClaim c : cList) {
+                        if (c.hasFunctionalScore() && c.rawScore > rMax) {
+                            rMax = c.rawScore
+                        }
+                    }
+                    rawMaxMap.put(k, rMax)
+                    double l0 = likelihood.getOrDefault(k, lMin)
+                    pOrigMap.put(k, sigmoid(l0))
+                    cleanEcMap.put(k, normalizeEc(cList.first().functionId))
+                }
+
+                List<String> ranked = new ArrayList<>(tier)
+                ranked.sort { String a, String b ->
+                    int cmp = Double.compare(sRankMap.get(b), sRankMap.get(a))
+                    if (cmp != 0) return cmp
+                    cmp = Double.compare(rawMaxMap.get(b), rawMaxMap.get(a))
+                    if (cmp != 0) return cmp
+                    cmp = Double.compare(pOrigMap.get(b), pOrigMap.get(a))
+                    if (cmp != 0) return cmp
+                    return cleanEcMap.get(a) <=> cleanEcMap.get(b)
+                }
+
+                int m = ranked.size()
+                double pTop = pOrigMap.get(ranked.get(0))
+                double minHeadroom = m * 1.0e-5d
+                if (pTop < pFloor + minHeadroom) {
+                    pTop = Math.min(0.999999d, pFloor + minHeadroom)
+                }
+                double step = Math.min(1.0e-4d, (pTop - pFloor) / (double) (m + 1))
+
+                double prevP = pTop
+                String topKey = ranked.get(0)
+                if (Math.abs(pTop - pOrigMap.get(topKey)) > 1.0e-12d) {
+                    likelihood.put(topKey, toClippedLogOdds(pTop))
+                    adjustedKeys++
+                    proteinChanged = true
+                }
+                for (int i = 1; i < m; i++) {
+                    String k = ranked.get(i)
+                    double orig = pOrigMap.get(k)
+                    double val = orig >= prevP ? Math.min(orig, Math.max(pFloor, prevP - step)) : orig
+                    if (Math.abs(val - orig) > 1.0e-12d) {
+                        likelihood.put(k, toClippedLogOdds(val))
+                        adjustedKeys++
+                        proteinChanged = true
+                    }
+                    prevP = val
+                }
+            }
+            if (proteinChanged) {
+                adjustedProteins++
+            }
+        }
+        [adjustedProteins: adjustedProteins, adjustedKeys: adjustedKeys]
+    }
+
+    private double toClippedLogOdds(double p) {
+        double pClamped = Math.min(0.999999d, Math.max(1.0e-6d, p))
+        double lo = Math.log(pClamped / (1.0d - pClamped))
+        Math.min(lMax, Math.max(lMin, lo))
+    }
+
+    private static double sigmoid(double x) {
+        if (x >= 500.0d) return 1.0d
+        if (x <= -500.0d) return 0.0d
+        1.0d / (1.0d + Math.exp(-x))
+    }
+
+    private static String normalizeEc(String fid) {
+        String s = (fid ?: '').trim()
+        while (s.regionMatches(true, 0, 'EC:', 0, 3) || s.regionMatches(true, 0, 'EC ', 0, 3)) {
+            s = s.substring(3).trim()
+        }
+        s
     }
 }

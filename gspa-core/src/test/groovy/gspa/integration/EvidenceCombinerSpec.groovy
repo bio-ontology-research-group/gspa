@@ -154,4 +154,97 @@ class EvidenceCombinerSpec extends Specification {
         // Should pick Pfam (0.54) over Diamond (0.48); single-claim log-odds of 0.54.
         Math.abs(logOdds - Math.log(0.54d / 0.46d)) < 1e-6
     }
+
+    private static EvidenceClaim ecClaim(String proteinId, String ecId, String source, EvidenceType type, double rawScore) {
+        double cal = 1.0d / (1.0d + Math.exp(-(4.0d * rawScore - 2.0d)))
+        new EvidenceClaim(
+            proteinId: proteinId,
+            functionType: AnnotationType.EC,
+            functionId: ecId,
+            evidenceType: type,
+            source: source,
+            rawScore: rawScore,
+            calibratedProb: cal,
+        )
+    }
+
+    def "conflictRankingFix off is byte-identical to baseline IterativeRefiner output"() {
+        given:
+        List<EvidenceClaim> claims = [
+            ecClaim('p1', 'EC:1.1.1.1', 'clean', EvidenceType.PROTEIN_LM_EMBEDDING, 0.96d),
+            ecClaim('p1', 'EC:1.1.1.1', 'mapred', EvidenceType.SEQUENCE_DEEPLEARNING, 0.95d),
+            ecClaim('p1', 'EC:1.1.1.1', 'deepectransformer', EvidenceType.SEQUENCE_DEEPLEARNING, 0.94d),
+            ecClaim('p1', 'EC:2.2.2.2', 'topec', EvidenceType.STRUCTURE_DEEPLEARNING, 0.88d),
+        ]
+        def baseCombiner = new EvidenceCombiner()
+        def baseRefiner = new IterativeRefiner(baseCombiner)
+        def baseState = new IntegrationState()
+
+        def offCombiner = new EvidenceCombiner(conflictRankingFix: false)
+        def offRefiner = new IterativeRefiner(offCombiner)
+        def offState = new IntegrationState()
+
+        when:
+        IntegratedAnnotationSet baseOut = baseRefiner.refine(claims, baseState)
+        IntegratedAnnotationSet offOut = offRefiner.refine(claims, offState)
+        File baseTsv = File.createTempFile('s1c-base-', '.tsv')
+        File offTsv = File.createTempFile('s1c-off-', '.tsv')
+        baseTsv.deleteOnExit()
+        offTsv.deleteOnExit()
+        gspa.integration.workflow.IntegrationArtifacts.writeIntegratedOutputTsv(baseOut, baseTsv)
+        gspa.integration.workflow.IntegrationArtifacts.writeIntegratedOutputTsv(offOut, offTsv)
+
+        then:
+        offRefiner.lastConflictAdjustedProteins == 0
+        offRefiner.lastConflictAdjustedKeys == 0
+        baseTsv.bytes == offTsv.bytes
+        // Under baseline (flag off), single topec STRUCTURE_DEEPLEARNING (0.75 weight) beats 3 sequence predictors (0.65 weight).
+        baseOut.provenance['p1|EC|EC:2.2.2.2'].finalProbability > baseOut.provenance['p1|EC|EC:1.1.1.1'].finalProbability
+    }
+
+    def "conflictRankingFix on fixes H4 structure-weight inversion and H2+H1 cross-group Noisy-OR inversion while preserving call tier"() {
+        given: 'p1 exhibits H4 (single topec 0.88 vs 3 sequence predictors ~0.95); p2 exhibits H2+H1 (mapred 0.92 + noise graphec 0.05 vs 3 sequence predictors 0.99)'
+        List<EvidenceClaim> claims = [
+            // Protein p1: H4 pattern
+            ecClaim('p1', 'EC:1.1.1.1', 'clean', EvidenceType.PROTEIN_LM_EMBEDDING, 0.96d),
+            ecClaim('p1', 'EC:1.1.1.1', 'mapred', EvidenceType.SEQUENCE_DEEPLEARNING, 0.95d),
+            ecClaim('p1', 'EC:1.1.1.1', 'deepectransformer', EvidenceType.SEQUENCE_DEEPLEARNING, 0.94d),
+            ecClaim('p1', 'EC:2.2.2.2', 'topec', EvidenceType.STRUCTURE_DEEPLEARNING, 0.88d),
+            // Protein p2: H2+H1 pattern
+            ecClaim('p2', 'EC:3.1.1.1', 'clean', EvidenceType.PROTEIN_LM_EMBEDDING, 0.99d),
+            ecClaim('p2', 'EC:3.1.1.1', 'deepectransformer', EvidenceType.SEQUENCE_DEEPLEARNING, 0.99d),
+            ecClaim('p2', 'EC:3.1.1.1', 'deepprozyme', EvidenceType.SEQUENCE_DEEPLEARNING, 0.98d),
+            ecClaim('p2', 'EC:3.2.2.2', 'mapred', EvidenceType.SEQUENCE_DEEPLEARNING, 0.92d),
+            ecClaim('p2', 'EC:3.2.2.2', 'graphec', EvidenceType.STRUCTURE_DEEPLEARNING, 0.05d),
+            // Protein p3: single-predictor control (clean only) — must remain untouched
+            ecClaim('p3', 'EC:4.1.1.1', 'clean', EvidenceType.PROTEIN_LM_EMBEDDING, 0.90d),
+            ecClaim('p3', 'EC:4.1.1.2', 'clean', EvidenceType.PROTEIN_LM_EMBEDDING, 0.75d),
+        ]
+
+        when:
+        def offRefiner = new IterativeRefiner(new EvidenceCombiner(conflictRankingFix: false))
+        def onRefiner = new IterativeRefiner(new EvidenceCombiner(conflictRankingFix: true))
+        IntegratedAnnotationSet offOut = offRefiner.refine(claims, new IntegrationState())
+        IntegratedAnnotationSet onOut = onRefiner.refine(claims, new IntegrationState())
+
+        then: 'baseline (off) inverts both p1 and p2'
+        offOut.provenance['p1|EC|EC:2.2.2.2'].finalProbability > offOut.provenance['p1|EC|EC:1.1.1.1'].finalProbability
+        offOut.provenance['p2|EC|EC:3.2.2.2'].finalProbability > offOut.provenance['p2|EC|EC:3.1.1.1'].finalProbability
+
+        and: 'with conflictRankingFix on, multi-predictor sequence consensus ranks #1 on both p1 and p2'
+        onRefiner.lastConflictAdjustedProteins == 2
+        onRefiner.lastConflictAdjustedKeys == 2
+        onOut.provenance['p1|EC|EC:1.1.1.1'].finalProbability > onOut.provenance['p1|EC|EC:2.2.2.2'].finalProbability
+        onOut.provenance['p2|EC|EC:3.1.1.1'].finalProbability > onOut.provenance['p2|EC|EC:3.2.2.2'].finalProbability
+
+        and: 'top-ranked candidates are not artificially inflated and called rivals stay above the 0.5 call floor'
+        onOut.provenance['p1|EC|EC:1.1.1.1'].finalProbability == offOut.provenance['p1|EC|EC:1.1.1.1'].finalProbability
+        onOut.provenance['p2|EC|EC:3.1.1.1'].finalProbability == offOut.provenance['p2|EC|EC:3.1.1.1'].finalProbability
+        onOut.provenance['p1|EC|EC:2.2.2.2'].finalProbability >= 0.5d
+        onOut.provenance['p2|EC|EC:3.2.2.2'].finalProbability >= 0.5d
+
+        and: 'single-predictor protein p3 is completely unchanged'
+        onOut.provenance['p3|EC|EC:4.1.1.1'].finalLogOdds == offOut.provenance['p3|EC|EC:4.1.1.1'].finalLogOdds
+        onOut.provenance['p3|EC|EC:4.1.1.2'].finalLogOdds == offOut.provenance['p3|EC|EC:4.1.1.2'].finalLogOdds
+    }
 }

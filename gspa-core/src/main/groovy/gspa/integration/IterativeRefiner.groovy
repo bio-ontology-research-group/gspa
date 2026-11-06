@@ -39,6 +39,8 @@ class IterativeRefiner {
     int maxIter = 6
     double epsilon = 0.005
     double damping = 0.5
+    int lastConflictAdjustedProteins = 0
+    int lastConflictAdjustedKeys = 0
 
     IterativeRefiner(EvidenceCombiner combiner) {
         this.combiner = combiner
@@ -59,6 +61,13 @@ class IterativeRefiner {
             // Repeated homolog/domain hits from one predictor are correlated
             // observations, not additional independent channels for rescue.
             counts[entry.key] = entry.value.collect { EvidenceClaim it -> [it.source, it.evidenceType] }.toSet().size()
+        }
+        lastConflictAdjustedProteins = 0
+        lastConflictAdjustedKeys = 0
+        if (combiner.conflictRankingFix) {
+            Map<String, Integer> adj = combiner.alignProteinConflictLikelihoods(byKey, likelihood)
+            lastConflictAdjustedProteins = adj.adjustedProteins ?: 0
+            lastConflictAdjustedKeys = adj.adjustedKeys ?: 0
         }
 
         // Seed posteriors from likelihood alone.
