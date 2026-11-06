@@ -67,6 +67,10 @@ class IntegrationWorkflowConfigSpec extends Specification {
         'operon ec delta <= 0'   | [operonEcRelativeDelta: 0.0d]                   | '--operon-ec-relative-delta'
         'operon ec delta < 0'    | [operonEcRelativeDelta: -0.1d]                  | '--operon-ec-relative-delta'
         'operon ec delta Inf'    | [operonEcRelativeDelta: Double.POSITIVE_INFINITY] | '--operon-ec-relative-delta'
+        's1c struct weight <= 0' | [stage1ConflictStructureWeight: 0.0d]           | '--stage1-conflict-structure-weight'
+        's1c struct weight > 1'  | [stage1ConflictStructureWeight: 1.1d]           | '--stage1-conflict-structure-weight'
+        's1c bonus < 0'          | [stage1ConflictSecondOpinionBonus: -0.01d]      | '--stage1-conflict-second-opinion-bonus'
+        's1c bonus > 1'          | [stage1ConflictSecondOpinionBonus: 1.01d]       | '--stage1-conflict-second-opinion-bonus'
     }
 
     def 'operon EC prior configuration defaults and valid window/control/bound values pass validation'() {
@@ -86,6 +90,9 @@ class IntegrationWorkflowConfigSpec extends Specification {
         cfg.operonEcCompetition == 'exclusive'
         cfg.operonEcCompetitionMargin == Double.POSITIVE_INFINITY
         cfg.operonEcRelativeDelta == 0.1d
+        !cfg.stage1ConflictRankingFix
+        cfg.stage1ConflictStructureWeight == 0.60d
+        cfg.stage1ConflictSecondOpinionBonus == 0.05d
 
         when: 'valid window modes, control modes, competition modes, Infinity margin, and zero boundary for gap-bp and weight'
         ['operon', 'genes', 'bp'].each { String w ->

@@ -184,6 +184,18 @@ class IntegrationWorkflow {
                 if (theta.second_opinion_bonus != null) {
                     combiner.secondOpinionBonus = (theta.second_opinion_bonus as Number).doubleValue()
                 }
+                combiner.conflictRankingFix = c.stage1ConflictRankingFix
+                combiner.conflictStructureWeight = c.stage1ConflictStructureWeight
+                combiner.conflictSecondOpinionBonus = c.stage1ConflictSecondOpinionBonus
+                if (theta.stage1_conflict_ranking_fix != null) {
+                    combiner.conflictRankingFix = Boolean.parseBoolean(String.valueOf(theta.stage1_conflict_ranking_fix))
+                }
+                if (theta.stage1_conflict_structure_weight != null) {
+                    combiner.conflictStructureWeight = (theta.stage1_conflict_structure_weight as Number).doubleValue()
+                }
+                if (theta.stage1_conflict_second_opinion_bonus != null) {
+                    combiner.conflictSecondOpinionBonus = (theta.stage1_conflict_second_opinion_bonus as Number).doubleValue()
+                }
 
                 // --- State with ontology, pathway, operon, gap and layout handles ---
                 state = new IntegrationState(genome ?: new Genome(id: genomeId))
@@ -456,6 +468,15 @@ class IntegrationWorkflow {
         // --- Refine ---
         integrated = audit.runStage('evidence_integration', true, null, null, state) {
             refiner.refine(claims, state)
+        }
+        if (refiner.combiner?.conflictRankingFix) {
+            audit.note('evidence_integration', [
+                stage1_conflict_ranking_fix        : true,
+                stage1_conflict_structure_weight   : refiner.combiner.conflictStructureWeight,
+                stage1_conflict_second_opinion_bonus: refiner.combiner.conflictSecondOpinionBonus,
+                stage1_conflict_adjusted_proteins  : refiner.lastConflictAdjustedProteins,
+                stage1_conflict_adjusted_keys      : refiner.lastConflictAdjustedKeys,
+            ])
         }
         if (gapContextSupport != null || c.gapPriorEcNamespaceFix) {
             audit.note('evidence_integration', [

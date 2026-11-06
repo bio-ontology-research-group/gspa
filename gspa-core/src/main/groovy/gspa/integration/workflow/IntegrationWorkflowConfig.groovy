@@ -116,6 +116,10 @@ class IntegrationWorkflowConfig {
     String operonEcCompetition = 'exclusive'
     double operonEcCompetitionMargin = Double.POSITIVE_INFINITY
     double operonEcRelativeDelta = 0.1d
+    /** Stage 0/1 within-protein conflict-ranking fix for competing EC candidates (default off; --stage1-conflict-ranking-fix enables). */
+    boolean stage1ConflictRankingFix = false
+    double stage1ConflictStructureWeight = 0.60d
+    double stage1ConflictSecondOpinionBonus = 0.05d
     double cgLambda = 1.0d
     int cgMinSupport = 3
     boolean cgRequireCredible = true
@@ -296,6 +300,12 @@ class IntegrationWorkflowConfig {
         }
         if (!Double.isFinite(operonEcRelativeDelta) || operonEcRelativeDelta <= 0.0d) {
             throw new IllegalArgumentException("--operon-ec-relative-delta must be finite and > 0")
+        }
+        if (!Double.isFinite(stage1ConflictStructureWeight) || stage1ConflictStructureWeight <= 0.0d || stage1ConflictStructureWeight > 1.0d) {
+            throw new IllegalArgumentException("--stage1-conflict-structure-weight must be in (0, 1]")
+        }
+        if (!Double.isFinite(stage1ConflictSecondOpinionBonus) || stage1ConflictSecondOpinionBonus < 0.0d || stage1ConflictSecondOpinionBonus > 1.0d) {
+            throw new IllegalArgumentException("--stage1-conflict-second-opinion-bonus must be in [0, 1]")
         }
         // An explicitly named reference must exist: a missing file is an error, not an absent prior.
         Map<String, File> named = [goOwlFile: goOwlFile, essentialFunctionsFile: essentialFunctionsFile,
