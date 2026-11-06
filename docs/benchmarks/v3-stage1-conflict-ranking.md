@@ -422,3 +422,7 @@ optimistic for those loci. Recount of `evaluation/outcomes.tsv` with every label
 
 The gain therefore holds on loci that were never inspected; on the independent label sets of the held-out genomes the remaining
 sample is too small to say more than "no harm".
+
+## Default on since f0f34968 (2026-11-06)
+
+On branch `agent/stage1-default-on` (commit `f0f34968`, jar `9abb732e72c27ddae426ce11fd9a7c924f544382feaa0a82756ccf969810ab2a`), the regression's `on` arm is now the engine, workflow, and CLI default (`--stage1-conflict-ranking-fix --stage1-conflict-structure-weight 0.60 --stage1-conflict-second-opinion-bonus 0.05`; workflow keys `stage1ConflictRankingFix: true`, `stage1ConflictStructureWeight: 0.60`, `stage1ConflictSecondOpinionBonus: 0.05`; `EvidenceCombiner.conflictRankingFix = true`, `IterativeRefiner.stage1ConflictRankingFix = true`). Off switch: `--no-stage1-conflict-ranking-fix` or workflow key `stage1ConflictRankingFix: false` (`Stage1ConflictDefaultOnIdentitySpec`, `benchmark/v3/shaheen/stage1-default-on-check.sbatch`). Shaheen identity check across `ec6-12` (`GCF_000327065.1`, selection), `ec6-0` (`GCA_000006965.1`, held-out), `ec6-9` (`GCF_000203935.1`, held-out), and single-predictor context cell `22` (`GCF_000015245.1`, `mapred`) verified `default == on` and `--no-stage1-conflict-ranking-fix == off` byte for byte in every integrated table, sidecar, and scalar stage ledger (`benchmark/v3/results/stage1-default-on-v1/`, jobs `15839398`–`15839401`).
