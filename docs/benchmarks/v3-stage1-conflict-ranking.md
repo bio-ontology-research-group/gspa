@@ -405,3 +405,20 @@ Fixing both defects (`--stage1-conflict-ranking-fix`):
 | Python harness tests | `PYTHONPATH=benchmark/v3 python3 -m unittest benchmark/v3/tests/test_stage1_conflict_ranking.py -v` (`6` tests, `0` failures) |
 | Protein IDs, `ec6` plan, runs, routes, evaluation | `benchmark/v3/shaheen/stage1-conflict-ranking-submit.sh 88646be9814c1538d7e3977a67d9b39db923fc98983065bd8d68c557c0009115 3689030f4c1e45dcaf2b23d06c355e5683a563f0ec61d7366e2898cdbe455429 protein-ids / ec6-plan / ec6 / main / contract / cohort / timing / routes / evaluate` (Shaheen jobs `15836625`, `15836635`–`15836715`, `15836738`–`15836740`, `15837118`, `15838310`) |
 | Checksums | `cd benchmark/v3/results/stage1-conflict-ranking-v1 && sha256sum -c SHA256SUMS` (`406` files) |
+
+## Recount without the diagnosed loci (main session, 2026-11-06 20:30 +03)
+
+The fix was designed after inspecting the 79 discordant loci, which lie in the held-out split, so the held-out numbers above are
+optimistic for those loci. Recount of `evaluation/outcomes.tsv` with every labelled pair of the 79 diagnosed proteins removed
+(`evaluation/acting_agent/acting_discordant_79.tsv`; exact two-sided sign test):
+
+| Slice | Pairs of the 79 diagnosed loci (improved / harmed) | All other pairs (improved / harmed, p) |
+|---|---|---|
+| All labelled pairs | 66 / 8 | 96 / 6 (p = 6e-22) |
+| Held-out test genomes (15 Price + 18 cohort) | 65 / 7 | 27 / 5 (p = 1e-4) |
+| Selection genomes (7 Pseudomonas) | 1 / 1 | 69 / 1 (p = 1e-19) |
+| Independent label sets (price148, Swiss-Prot) | 18 / 5 | 18 / 3 (p = 0.0015) |
+| Independent label sets, held-out test genomes | 17 / 4 | 5 / 3 (p = 0.73) |
+
+The gain therefore holds on loci that were never inspected; on the independent label sets of the held-out genomes the remaining
+sample is too small to say more than "no harm".
