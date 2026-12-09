@@ -65,10 +65,11 @@ V5_T1PROK_PQ = ROOT / "gspa-ml-v5/out/v5_a1_planetary_3di_vs_t1prok.parquet"
 OPERON_PQ = ROOT / "gspa-v9.3/release/v93_476k_fam_operon_edges_16p7m.parquet"
 V80_OPERON_PQ = ROOT / "gspa-v8.0/release/v80_planetary_operon_pairs.parquet"
 
+MOD_IDX_PQ = ROOT / "gspa-v9.6/eval/pilot2_harness/v96_kegg_module_ko_index.parquet"
 KO_EC = ROOT / "gspa-v9.0/data/dgpp_ref/go_mapping/ko_ec.tsv"
 KEGG_LIST_KO = ROOT / "atlas-refinement-v2/in/refs/kegg_list_ko.tsv"
-KEGG_MOD_KO = ROOT / "atlas-refinement-v2/in/refs/kegg_link_module_ko.tsv"
-KEGG_PW_KO = ROOT / "atlas-refinement-v2/in/refs/kegg_link_pathway_ko.tsv"
+KEGG_MOD_KO = ROOT / "atlas-refinement-v2/in/refs/kegg_link_ko_module.tsv"
+KEGG_PW_KO = ROOT / "atlas-refinement-v2/in/refs/kegg_link_ko_pathway.tsv"
 SPROT_META = ROOT / "gspa-ml-v5/refs/sprot_all_tax_ec_go.tsv.gz"
 
 EC4_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$")
@@ -235,11 +236,16 @@ def build_ref_tsvs(tmp_dir: Path) -> dict[str, Path]:
         for ln in f:
             ps = ln.rstrip("\n").split("\t")
             if len(ps) >= 2:
-                md = ps[0].replace("md:", "").strip()
-                ko = ps[1].replace("ko:", "").strip()
-                if md and ko:
+                ko = ps[0].replace("ko:", "").strip()
+                md = ps[1].replace("md:", "").strip()
+                if KO_RE.match(ko) and MOD_RE.match(md):
                     ko_to_mods[ko].add(md)
                     mod_to_ec4[md] |= ko_to_ec4.get(ko, set())
+    midx_tbl = pq.read_table(MOD_IDX_PQ)
+    for md, ko in zip(midx_tbl["module_id"].to_pylist(), midx_tbl["ko_id"].to_pylist()):
+        if KO_RE.match(ko) and MOD_RE.match(md):
+            ko_to_mods[ko].add(md)
+            mod_to_ec4[md] |= ko_to_ec4.get(ko, set())
 
     ko_to_pws: dict[str, set[str]] = defaultdict(set)
     pw_to_kos: dict[str, set[str]] = defaultdict(set)
@@ -247,14 +253,14 @@ def build_ref_tsvs(tmp_dir: Path) -> dict[str, Path]:
         for ln in f:
             ps = ln.rstrip("\n").split("\t")
             if len(ps) >= 2:
-                pw = ps[0].replace("path:", "").strip()
-                ko = ps[1].replace("ko:", "").strip()
-                if pw.startswith("map") and ko:
+                ko = ps[0].replace("ko:", "").strip()
+                pw = ps[1].replace("path:", "").strip()
+                if KO_RE.match(ko) and pw.startswith("map") and not pw.startswith(("map011", "map012")):
                     pw_to_kos[pw].add(ko)
-    # Match exact Pilot 2 filter: only specific pathways with 3 <= n_kos <= 120!
+    # Match exact Pilot 2 filter: only specific pathways with 2 <= n_kos <= 80!
     pw_to_ec4: dict[str, set[str]] = defaultdict(set)
     for pw, kos in pw_to_kos.items():
-        if 3 <= len(kos) <= 120:
+        if 2 <= len(kos) <= 80:
             for ko in kos:
                 ko_to_pws[ko].add(pw)
                 pw_to_ec4[pw] |= ko_to_ec4.get(ko, set())
