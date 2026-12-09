@@ -15,14 +15,20 @@ Applies exact frozen Stage A Pilot 1 rules across all 64 scanned shards:
 """
 from __future__ import annotations
 
+import argparse
 import csv
+import gzip
 import hashlib
+import importlib.util
 import json
 import math
+import os
+import re
 import shutil
 import subprocess
 import time
-from collections import Counter
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -77,12 +83,178 @@ def score_fam_frozen(pinfo: dict, med_bits: float, med_rank: float, n_lin: int, 
     return round(max(0.50, min(0.96, (base + lin_bonus - decay) * mult)), 4)
 
 
+def inspect_skipped_windows(skipped_entries: list[dict], manifest_pq: Path, worker_mod) -> list[dict]:
+    """Read exact DNA window sequence for every skipped timeout entry so we report what stalled cmscan."""
+    if not skipped_entries:
+        return []
+    gids = sorted({x["gid"] for x in skipped_entries if x.get("gid")})
+    mt = pq.read_table(manifest_pq, filters=[("genome_id", "in", gids)])
+    m_by_gid = {r["genome_id"]: r for r in mt.to_pylist()}
+    out = []
+    for entry in skipped_entries:
+        gid = entry.get("gid", "")
+        wid = entry.get("wid", "")
+        arm = entry.get("arm", "")
+        rec = dict(entry)
+        mr = m_by_gid.get(gid)
+        if mr:
+            rec["source_db"] = mr["source_db"]
+            rec["panel_group"] = mr["panel_group"]
+            try:
+                if mr["loc_type"] == "tar_offset":
+                    with open(mr["loc_path"], "rb") as fh:
+                        fh.seek(int(mr["offset"]))
+                        raw_b = fh.read(int(mr["size"]))
+                elif mr["loc_type"] == "file":
+                    raw_b = Path(mr["loc_path"]).read_bytes()
+                else:
+                    raw_b = b""
+                if raw_b:
+                    raw = gzip.decompress(raw_b) if int(mr["is_gz"]) else raw_b
+                    contigs = worker_mod.parse_fasta_bytes(raw)
+                    _g, cid, _gi, ws_s, we_s, strand = wid.rsplit("|", 5)
+                    dna = contigs.get(cid, "")
+                    ws, we = int(ws_s), int(we_s)
+                    seq = dna[ws - 1 : we]
+                    if strand == "-":
+                        seq = worker_mod.revcomp(seq)
+                    if arm == "reversed_upstream":
+                        seq = seq[::-1]
+                    n = len(seq)
+                    n_cnt = seq.count("N")
+                    gc = (seq.count("G") + seq.count("C")) / max(1, n)
+                    max_homo = max((len(m.group(0)) for m in re.finditer(r"(.)\1*", seq)), default=0)
+                    max_dinuc = max((len(m.group(0)) for m in re.finditer(r"(..)\1+", seq)), default=0)
+                    # Check longest exact inverted repeat (stem) length
+                    rc = worker_mod.revcomp(seq)
+                    max_inv = 0
+                    for k in range(30, 7, -1):
+                        kmers = {seq[i : i + k] for i in range(0, max(0, n - k + 1))}
+                        if any(rc[i : i + k] in kmers for i in range(0, max(0, n - k + 1))):
+                            max_inv = k
+                            break
+                    base_counts = dict(Counter(seq))
+                    rec["seq_diagnostics"] = {
+                        "actual_len": n,
+                        "gc_frac": round(gc, 4),
+                        "n_count": n_cnt,
+                        "max_homopolymer_run": max_homo,
+                        "max_dinuc_repeat_bp": max_dinuc,
+                        "max_inverted_repeat_kmer_bp": max_inv,
+                        "base_counts": base_counts,
+                        "seq_prefix_80": seq[:80],
+                        "seq_suffix_80": seq[-80:],
+                    }
+            except Exception as e:
+                rec["seq_diagnostics_error"] = str(e)
+        out.append(rec)
+    return out
+
+
+def run_shard16_code_equivalence_check(
+    skipped_gids: set[str],
+    manifest_pq: Path,
+    genes_dir: Path,
+    worker_mod,
+    tmp_dir: Path,
+) -> dict:
+    """Scorer requirement (2): run BOTH the original 192-bucket code (_scan_direct_worker) AND the new per-genome code
+    (_scan_one_genome_worker) on the first 200 non-skipped genomes of shard 16 and verify 100% identical hits."""
+    t0 = time.time()
+    man_tbl = pq.read_table(manifest_pq, filters=[("shard_id", "=", 16)])
+    cand_rows = [r for r in man_tbl.to_pylist() if r["genome_id"] not in skipped_gids][:200]
+    cand_gids = {r["genome_id"] for r in cand_rows}
+
+    g_tbl = pq.read_table(genes_dir / "shard_id=16")
+    genes_sub: dict[str, dict[str, list[tuple]]] = defaultdict(lambda: defaultdict(list))
+    for gid, cid, st, en, strand, edge, fid in zip(
+        g_tbl["genome_id"].to_pylist(),
+        g_tbl["contig"].to_pylist(),
+        g_tbl["start_bp"].to_pylist(),
+        g_tbl["end_bp"].to_pylist(),
+        g_tbl["strand"].to_pylist(),
+        g_tbl["is_edge"].to_pylist(),
+        g_tbl["fam_id"].to_pylist(),
+    ):
+        if gid in cand_gids:
+            genes_sub[gid][cid].append((int(st), int(en), strand, int(edge), fid))
+    for gm in genes_sub.values():
+        for gl in gm.values():
+            gl.sort(key=lambda x: x[0])
+
+    shm_root = Path("/dev/shm")
+    shm_dir = (shm_root / f"v96_eqchk_{os.getpid()}") if (shm_root.exists() and shutil.disk_usage(shm_root).free >= (5 << 30)) else (tmp_dir / "eqchk_shm")
+    shm_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        # Mode A: original bucket code (_scan_direct_worker across 40 buckets of 5 genomes)
+        buckets: list[list[tuple]] = [[] for _ in range(40)]
+        for idx, r in enumerate(cand_rows):
+            buckets[idx % 40].append((r["genome_id"], r["loc_type"], r["loc_path"], int(r["offset"]), int(r["size"]), int(r["is_gz"]), None))
+        tasks_a = [(wi, b, {it[0]: genes_sub.get(it[0], {}) for it in b}, str(shm_dir), 999000) for wi, b in enumerate(buckets) if b]
+        real_a, rev_a = [], []
+        with ProcessPoolExecutor(max_workers=len(tasks_a)) as ex:
+            for res in ex.map(worker_mod._scan_direct_worker, tasks_a):
+                real_a.extend(res["real"])
+                rev_a.extend(res["rev"])
+
+        # Mode B: new per-genome code (_scan_one_genome_worker across all 200 genomes)
+        tasks_b = [
+            ((r["genome_id"], r["loc_type"], r["loc_path"], int(r["offset"]), int(r["size"]), int(r["is_gz"]), None),
+             genes_sub.get(r["genome_id"], {}), str(shm_dir), 999000 + idx)
+            for idx, r in enumerate(cand_rows)
+        ]
+        real_b, rev_b = [], []
+        with ProcessPoolExecutor(max_workers=min(192, len(tasks_b))) as ex:
+            for res in ex.map(worker_mod._scan_one_genome_worker, tasks_b):
+                real_b.extend(res["real"])
+                rev_b.extend(res["rev"])
+
+        set_ra, set_rb = set(real_a), set(real_b)
+        set_va, set_vb = set(rev_a), set(rev_b)
+        link_real_a = sorted(worker_mod.link_hits(real_a, "downstream", genes_sub))
+        link_real_b = sorted(worker_mod.link_hits(real_b, "downstream", genes_sub))
+        link_up_a = sorted(worker_mod.link_hits(real_a, "upstream_gene", genes_sub))
+        link_up_b = sorted(worker_mod.link_hits(real_b, "upstream_gene", genes_sub))
+        link_far_a = sorted(worker_mod.link_hits(real_a, "far_gene", genes_sub))
+        link_far_b = sorted(worker_mod.link_hits(real_b, "far_gene", genes_sub))
+
+        assert set_ra == set_rb, f"Equivalence mismatch on real hits: {len(set_ra)} vs {len(set_rb)}"
+        assert set_va == set_vb, f"Equivalence mismatch on rev hits: {len(set_va)} vs {len(set_vb)}"
+        assert link_real_a == link_real_b and link_up_a == link_up_b and link_far_a == link_far_b
+
+        return {
+            "n_genomes_tested": len(cand_rows),
+            "shard_tested": 16,
+            "wall_seconds": round(time.time() - t0, 2),
+            "raw_real_hits_bucket_vs_per_genome": [len(set_ra), len(set_rb)],
+            "raw_rev_hits_bucket_vs_per_genome": [len(set_va), len(set_vb)],
+            "linked_real_identical": True,
+            "linked_upstream_gene_identical": True,
+            "linked_far_gene_identical": True,
+            "n_linked_real_rows": len(link_real_a),
+            "n_linked_upstream_rows": len(link_up_a),
+            "n_linked_far_rows": len(link_far_a),
+            "exact_hit_set_identical": True,
+        }
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--script-dir", required=True)
+    args = ap.parse_args()
     t0 = time.time()
     tmp_dir = OUT_DIR / f"_tmp_agg_{int(time.time())}"
     ddb_tmp = tmp_dir / "ddb"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     ddb_tmp.mkdir(parents=True, exist_ok=True)
+
+    # Load worker module dynamically from SCRIPT_DIR for skipped-window inspection & code equivalence check
+    w_spec = importlib.util.spec_from_file_location("b4e2_worker", Path(args.script_dir) / "v96_stageb_b4e2_worker.py")
+    assert w_spec and w_spec.loader
+    worker_mod = importlib.util.module_from_spec(w_spec)
+    w_spec.loader.exec_module(worker_mod)
 
     try:
         # 1. Verify all 64 shards completed cleanly
@@ -105,14 +277,40 @@ def main() -> None:
             arm: sum(st["raw_ga_hits"][arm] for st in shard_stats)
             for arm in ("real", "shuffled_genome", "reversed_upstream")
         }
+        # Collect ALL skipped timeout windows/genomes across all 64 shards (Scorer req 1 & 3)
+        all_skipped_raw = []
+        for st in shard_stats:
+            for item in st.get("skipped_timeout_windows", ()):
+                rec = dict(item)
+                rec["shard"] = st["shard"]
+                if "gid" not in rec and "wid" in rec:
+                    rec["gid"] = rec["wid"].split("|", 1)[0]
+                all_skipped_raw.append(rec)
+        skipped_gids = sorted({x["gid"] for x in all_skipped_raw if x.get("gid")})
+        skipped_detailed = inspect_skipped_windows(all_skipped_raw, MANIFEST_PQ, worker_mod)
+        skipped_by_source = Counter(x.get("source_db", "unknown") for x in skipped_detailed)
+
+        # Write skipped_gids TSV for DuckDB to exclude from ALL FIVE ARMS (100% 5-arm symmetry!)
+        p_skip_gids = tmp_dir / "skipped_gids.tsv"
+        with open(p_skip_gids, "wt") as f:
+            f.write("genome_id\n")
+            for sg in skipped_gids:
+                f.write(f"{sg}\n")
+
+        # Run Scorer req (2): exact code-equivalence parity check on 200 non-skipped shard 16 genomes
+        print("=== [4E-2 Agg 1b/4] Running 200-genome code-equivalence check (bucket vs per-genome worker) ===", flush=True)
+        equiv_check = run_shard16_code_equivalence_check(set(skipped_gids), MANIFEST_PQ, GENES_DIR, worker_mod, tmp_dir)
+        print("  Code equivalence check:", json.dumps(equiv_check), flush=True)
+
         print(
-            f"=== [4E-2 Agg 1/4] Verified 64/64 shards: {tot_scanned:,} genomes, {tot_wins:,} windows ({tot_mbp:,.1f} Mbp), "
+            f"=== [4E-2 Agg 1/4] Verified 64/64 shards: {tot_scanned:,} genomes ({len(skipped_gids)} skipped across ALL 5 arms -> "
+            f"{tot_scanned - len(skipped_gids):,} active balanced genomes), {tot_wins:,} windows ({tot_mbp:,.1f} Mbp), "
             f"raw GA hits={tot_raw_ga}, sum worker_sec={tot_worker_sec:,.1f}s ({tot_worker_sec/3600:.2f} node-hr) ===",
             flush=True,
         )
 
         # 2. Aggregate all 64 shard parquets in DuckDB + resolve AntiFam across all 4 HMM tables + TMbed lookup keys
-        print("=== [4E-2 Agg 2/4] DuckDB aggregation + AntiFam exclusion + TMbed join ===", flush=True)
+        print("=== [4E-2 Agg 2/4] DuckDB aggregation (dropping skipped genomes from ALL 5 arms) + AntiFam + TMbed ===", flush=True)
         p_agg_pq = tmp_dir / "agg_clean.parquet"
         p_core_idx = tmp_dir / "hit_core_idx.tsv"
         p_other_tm = tmp_dir / "hit_other_tm.tsv"
@@ -125,9 +323,18 @@ SET memory_limit = '310GB';
 SET temp_directory = '{ddb_tmp}';
 SET preserve_insertion_order = false;
 
-CREATE TEMP TABLE raw_hits AS
+CREATE TEMP TABLE skip_gids AS SELECT genome_id FROM read_csv('{p_skip_gids}', delim='\t', header=true);
+
+CREATE TEMP TABLE raw_hits_all AS
 SELECT fam_id, rna_model, arm, bits, rank, is_edge, genome_id
 FROM read_parquet('{HITS_DIR}/hits_s*.parquet');
+
+-- Enforce 100% 5-arm symmetry: exclude ANY genome that timed out on ANY arm from ALL FIVE ARMS!
+CREATE TEMP TABLE raw_hits AS
+SELECT h.*
+FROM raw_hits_all h
+LEFT JOIN skip_gids sk ON h.genome_id = sk.genome_id
+WHERE sk.genome_id IS NULL;
 
 CREATE TEMP TABLE hit_fams AS
 SELECT DISTINCT fam_id FROM raw_hits;
@@ -159,6 +366,10 @@ COPY (
     SELECT 'n_antifam_excluded_fams', COUNT(*)::BIGINT FROM antifam
     UNION ALL
     SELECT 'n_empty_fam_id', COUNT(*)::BIGINT FROM clean_hits WHERE fam_id IS NULL OR fam_id = ''
+    UNION ALL
+    SELECT 'n_skipped_gid_rows_dropped_across_all_5_arms', (SELECT COUNT(*)::BIGINT FROM raw_hits_all) - (SELECT COUNT(*)::BIGINT FROM raw_hits)
+    UNION ALL
+    SELECT 'n_skipped_gid_rows_remaining', COUNT(*)::BIGINT FROM clean_hits c INNER JOIN skip_gids s ON c.genome_id = s.genome_id
 ) TO '{p_af_cnt}' (HEADER true, DELIMITER '\t');
 
 COPY (
@@ -209,6 +420,7 @@ COPY (
 
         af_stats = {r["k"]: int(r["v"]) for r in csv.DictReader(open(p_af_cnt), delimiter="\t")}
         assert af_stats["n_empty_fam_id"] == 0, f"Empty fam_id leak: {af_stats}"
+        assert af_stats["n_skipped_gid_rows_remaining"] == 0, f"Skipped genome leaked into clean_hits: {af_stats}"
         edge_stats = {r["arm"]: {"n_edge_hits": int(r["n_edge_hits"]), "n_complete_hits": int(r["n_complete_hits"])} for r in csv.DictReader(open(p_edge_cnt), delimiter="\t")}
 
         # Load TMbed tm_h
@@ -376,7 +588,14 @@ COPY (
             "typed_layer_b_only_no_go_id": True,
             "score_formula_note": "Frozen Stage A Pilot 1 hand-set formula; NOT a calibrated probability.",
             "n_shards_verified": len(shard_stats),
-            "n_genomes_scanned": tot_scanned,
+            "n_genomes_scanned_raw": tot_scanned,
+            "n_genomes_excluded_all_5_arms_for_timeout": len(skipped_gids),
+            "n_genomes_active_balanced_all_5_arms": tot_scanned - len(skipped_gids),
+            "skipped_genomes_list": skipped_gids,
+            "skipped_by_source": dict(skipped_by_source),
+            "skipped_timeout_window_diagnostics": skipped_detailed,
+            "shard16_scheduling_note": "Shards 0..15 and 17..63 ran with 192-bucket scheduling (commit 7ce3b9cc); shard 16 ran with per-genome scheduling + 90s/15s bisection timeout (commit 445eef59) after an input sequence in shard 16 stalled cmscan on nid00215 and nid00027.",
+            "shard16_code_equivalence_check": equiv_check,
             "n_windows_scanned": tot_wins,
             "total_window_mbp": tot_mbp,
             "sum_worker_node_seconds": tot_worker_sec,
