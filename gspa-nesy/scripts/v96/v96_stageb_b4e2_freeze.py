@@ -85,7 +85,7 @@ def compute_change6_and_change8(main_pq: Path, manifest_pq: Path, hits_dir: Path
     # Change 6: lineage sensitivity on real arm using exact same AntiFam-cleaned families (families present in main_pq!)
     sql = f"""
 SET threads = 16;
-SET memory_limit = '64GB';
+SET memory_limit = '32GB';
 CREATE TEMP TABLE keep_fams AS SELECT DISTINCT fam_id FROM read_parquet('{main_pq}') WHERE arm = 'real';
 CREATE TEMP TABLE man AS SELECT genome_id, source_db, COALESCE(NULLIF(species_gtdb,''), '') AS sp, COALESCE(NULLIF(phylum,''), '') AS phy FROM read_parquet('{manifest_pq}');
 CREATE TEMP TABLE h AS

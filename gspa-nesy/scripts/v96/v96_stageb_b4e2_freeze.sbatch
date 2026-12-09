@@ -1,16 +1,14 @@
 #!/bin/bash
 #SBATCH --job-name=v96_4e2_freeze
 #SBATCH --account=k10018
-#SBATCH --partition=workq
+#SBATCH --partition=dtn
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
 #SBATCH --time=00:20:00
-#SBATCH --exclude=nid00022
 #SBATCH --output=/scratch/project/k10018/gspa-v3/gspa-v9.6/logs/v96_4e2_freeze_%j.out
 #SBATCH --error=/scratch/project/k10018/gspa-v3/gspa-v9.6/logs/v96_4e2_freeze_%j.err
 
-[ -n "${EQ_ENVS_MOUNTED:-}" ] || exec /project/k10018/sw/sqsh/with-sqsh bash "$0" "$@"
 set -euo pipefail
 
 SCRIPT_DIR="$1"

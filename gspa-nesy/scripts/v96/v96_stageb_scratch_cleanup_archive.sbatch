@@ -1,12 +1,11 @@
 #!/bin/bash
 #SBATCH --job-name=v96_cleanup
 #SBATCH --account=k10018
-#SBATCH --partition=workq
+#SBATCH --partition=dtn
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=16
 #SBATCH --time=00:30:00
-#SBATCH --exclude=nid00022
 #SBATCH --output=/scratch/project/k10018/gspa-v3/gspa-v9.6/logs/v96_cleanup_%j.out
 #SBATCH --error=/scratch/project/k10018/gspa-v3/gspa-v9.6/logs/v96_cleanup_%j.err
 
