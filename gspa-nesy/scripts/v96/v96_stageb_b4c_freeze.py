@@ -67,7 +67,7 @@ def main() -> None:
         rdr = csv.DictReader(f, delimiter="\t")
         for r in rdr:
             q = r["query_acc"]
-            fi = float(r["mmseqs_fident"])
+            fi = float(r["seq_fident"])
             excl_cnt_ge25[q] += 1
             if fi >= 0.30:
                 excl_cnt_ge30[q] += 1
@@ -75,45 +75,45 @@ def main() -> None:
     near_cap_ge1500 = {q for q, c in excl_cnt_ge25.items() if c >= 1500}
     near_cap_ge1800 = {q for q, c in excl_cnt_ge25.items() if c >= 1800}
     near_cap_ge1900 = {q for q, c in excl_cnt_ge25.items() if c >= 1900}
-    # Also check how many queries hit >= 1,500 / >= 1,800 / >= 1,900 among active 1,766
     dom_tbl = pq.read_table(WORK_DIR / "b4c_multidom_merizo_domains.parquet")
     active_accs = set(dom_tbl["uniprot_acc"].to_pylist())
     active_near_1500 = sorted(near_cap_ge1500 & active_accs)
     active_near_1800 = sorted(near_cap_ge1800 & active_accs)
     active_near_1900 = sorted(near_cap_ge1900 & active_accs)
-    # Match exact reviewer definition: top-19 highest exclusion counts (or >= 1,700)
     top_excl_active = sorted(((excl_cnt_ge25[q], excl_cnt_ge30[q], q) for q in active_accs if excl_cnt_ge25[q] >= 1500), reverse=True)
-    # Reviewer noted "19 proteins sit at or near the cap (11 above 1,900)" -> check cutoff
     n_ge1900 = sum(1 for c25, _, _ in top_excl_active if c25 > 1900)
-    # Drop all active proteins with >= 1,500 exclusion pairs (strictly supersets the 19 near-cap proteins!)
     drop_ge1500 = {q for _, _, q in top_excl_active}
 
-    # 2. Re-score single-EC3 strict table with & without drop_ge1500 (Change 1) + fident < 0.15 breakdown (Change 3)
+    # 2. Re-score single-EC3 strict table with & without drop_ge1500 / drop_ge1800 (Change 1) + fident < 0.15 breakdown (Change 3)
     calls_tbl = pq.read_table(WORK_DIR / "b4c_multidom_bench_calls.parquet")
     calls_schema = [{"name": f.name, "type": str(f.type)} for f in calls_tbl.schema]
     dom_schema = [{"name": f.name, "type": str(f.type)} for f in dom_tbl.schema]
 
     rows = calls_tbl.to_pylist()
-    # Identify single-EC3 queries from targets TSV
     single_ec3_accs = set()
     with open(WORK_DIR / "b4c_rcsb_nr30_targets.tsv") as f:
         for r in csv.DictReader(f, delimiter="\t"):
-            if int(r["is_single_ec3"]) == 1 and r["uniprot_acc"] in active_accs:
+            if int(r["n_ec3"]) == 1 and r["uniprot_acc"] in active_accs:
                 single_ec3_accs.add(r["uniprot_acc"])
 
     def eval_subset(excl_tag: str, exclude_accs: set[str]) -> dict:
         full_map = {}
-        chop_map = {}
+        chop_by_acc: dict[str, list[dict]] = defaultdict(list)
         for r in rows:
-            if r["arm"] != "real" or r["excl_cutoff"] != excl_tag or r["call_level"] != "EC3":
+            if r["excl_regime"] != excl_tag or r["assertion_type"] != "CHEMISTRY_CLASS_FOLD":
                 continue
             acc = r["uniprot_acc"]
             if acc not in single_ec3_accs or acc in exclude_accs:
                 continue
-            if r["mode"] == "full_chain":
+            if r["arm"] == "full_chain":
                 full_map[acc] = r
-            elif r["mode"] == "chopped_top_domain":
-                chop_map[acc] = r
+            elif r["arm"] == "chopped":
+                chop_by_acc[acc].append(r)
+
+        chop_map = {
+            acc: max(lst, key=lambda c: (float(c["score"]), float(c["top_bits"]), str(c["statement"])))
+            for acc, lst in chop_by_acc.items()
+        }
         f_called = len(full_map)
         f_right = sum(1 for r in full_map.values() if r["is_right"])
         f_wrong = f_called - f_right
@@ -125,7 +125,6 @@ def main() -> None:
         u_right = f_right + g_right
         u_wrong = f_wrong + g_wrong
 
-        # Breakdown of gained calls by best_fident bin
         gained_by_fi = {}
         for lo, hi, tag in ((0.0, 0.15, "lt15"), (0.15, 0.20, "15_20"), (0.20, 0.25, "20_25"), (0.25, 0.30, "25_30"), (0.30, 1.01, "ge30")):
             sub = [r for r in gained if lo <= float(r["best_fident"]) < hi]
@@ -147,7 +146,6 @@ def main() -> None:
             "gained_by_fident_bin": gained_by_fi,
         }
 
-    # Check exact threshold giving 19 proteins near cap (also compute >= 1,500 and >= 1,800)
     near_1800_set = set(active_near_1800)
     sensitivity = {
         "exclusion_cap_audit": {
@@ -158,11 +156,11 @@ def main() -> None:
             "n_active_ge_1500": len(active_near_1500),
             "top_25_active_excl_counts": [{"uniprot_acc": q, "n_ge25": c25, "n_ge30": c30} for c25, c30, q in top_excl_active[:25]],
         },
-        "excl_ge30_all_1695": eval_subset("ge30", set()),
-        "excl_ge30_drop_ge1800_near_cap": eval_subset("ge30", near_1800_set),
-        "excl_ge30_drop_ge1500_near_cap": eval_subset("ge30", drop_ge1500),
-        "excl_ge50_all_1695": eval_subset("ge50", set()),
-        "excl_ge50_drop_ge1500_near_cap": eval_subset("ge50", drop_ge1500),
+        "excl_ge30_all_1695": eval_subset("excl_ge30_main", set()),
+        "excl_ge30_drop_ge1800_near_cap": eval_subset("excl_ge30_main", near_1800_set),
+        "excl_ge30_drop_ge1500_near_cap": eval_subset("excl_ge30_main", drop_ge1500),
+        "excl_ge50_all_1695": eval_subset("excl_ge50_secondary", set()),
+        "excl_ge50_drop_ge1500_near_cap": eval_subset("excl_ge50_secondary", drop_ge1500),
     }
 
     # 3. Copy reviewed parquets BIT-FOR-BIT IDENTICAL to FREEZE_DIR and verify SHA-256
