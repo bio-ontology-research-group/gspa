@@ -37,7 +37,7 @@ from pathlib import Path
 import pyarrow.parquet as pq
 
 ROOT = Path("/scratch/project/k10018/gspa-v3")
-OUT_DIR = ROOT / "gspa-v9.6/work/stage_b_b4e1_struct_ec_catalog"
+OUT_DIR = ROOT / "gspa-v9.6/work/stage_b_b4e1_struct_ec_catalog_v2"
 DUCKDB = "/project/k10018/sw/bin/duckdb"
 
 # All 4 target lists (for combined 115,902-family supplier/anchor banlist — ZERO sealed labels ever read!)
@@ -441,22 +441,32 @@ WHERE bn.fam_id IS NULL
   AND p.bits >= 80.0 AND p.evalue <= 1e-3;
 
 -- Aggregate per (fam_id, ec3) in each pool, then pick top EC3 + purity + margin!
+-- Tie-break priority on equal bits matches Steps 1 & 2 insertion order: FOLDSEEK_SPROT (3) > FOLD3DI_SPROT (2) > FOLD3DI_T1PROK (1)
 CREATE TEMP TABLE agg_ec3_sprot AS
 SELECT fam_id, ec3,
        MAX(bits) AS max_bits, SUM(bits) AS sum_bits, COUNT(*)::BIGINT AS n_hits,
-       ARG_MAX(struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src), bits) AS best
+       ARG_MAX(
+           struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src),
+           struct_pack(b := bits, p := CASE WHEN src = 'FOLDSEEK_SPROT' THEN 3 ELSE 2 END, fi := fi)
+       ) AS best
 FROM raw_ec3_sprot GROUP BY 1, 2;
 
 CREATE TEMP TABLE agg_ec3_t1prok AS
 SELECT fam_id, ec3,
        MAX(bits) AS max_bits, SUM(bits) AS sum_bits, COUNT(*)::BIGINT AS n_hits,
-       ARG_MAX(struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src), bits) AS best
+       ARG_MAX(
+           struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src),
+           struct_pack(b := bits, p := 1, fi := fi)
+       ) AS best
 FROM raw_ec3_t1prok GROUP BY 1, 2;
 
 CREATE TEMP TABLE agg_ec3_comb AS
 SELECT fam_id, ec3,
        MAX(max_bits) AS max_bits, SUM(sum_bits) AS sum_bits, SUM(n_hits)::BIGINT AS n_hits,
-       ARG_MAX(best, max_bits) AS best
+       ARG_MAX(
+           best,
+           struct_pack(b := max_bits, p := CASE best.src WHEN 'FOLDSEEK_SPROT' THEN 3 WHEN 'FOLD3DI_SPROT' THEN 2 ELSE 1 END, fi := best.fi)
+       ) AS best
 FROM (
     SELECT fam_id, ec3, max_bits, sum_bits, n_hits, best FROM agg_ec3_sprot
     UNION ALL
@@ -623,7 +633,10 @@ WHERE bn.fam_id IS NULL
 CREATE TEMP TABLE top_ec4_sprot AS
 WITH a AS (
     SELECT fam_id, ec4, MAX(bits) AS max_bits, SUM(bits) AS sum_bits,
-           ARG_MAX(struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src), bits) AS best
+           ARG_MAX(
+               struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src),
+               struct_pack(b := bits, p := CASE WHEN src = 'FOLDSEEK_SPROT' THEN 3 ELSE 2 END, fi := fi)
+           ) AS best
     FROM raw_ec4_sprot GROUP BY 1, 2
 ),
 r AS (
@@ -637,7 +650,10 @@ FROM r WHERE rn = 1;
 CREATE TEMP TABLE top_ec4_t1prok AS
 WITH a AS (
     SELECT fam_id, ec4, MAX(bits) AS max_bits, SUM(bits) AS sum_bits,
-           ARG_MAX(struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src), bits) AS best
+           ARG_MAX(
+               struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src),
+               struct_pack(b := bits, p := 1, fi := fi)
+           ) AS best
     FROM raw_ec4_t1prok GROUP BY 1, 2
 ),
 r AS (
@@ -651,7 +667,10 @@ FROM r WHERE rn = 1;
 CREATE TEMP TABLE top_ec4_comb AS
 WITH a AS (
     SELECT fam_id, ec4, MAX(bits) AS max_bits, SUM(bits) AS sum_bits,
-           ARG_MAX(struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src), bits) AS best
+           ARG_MAX(
+               struct_pack(hit_id := hit_id, ev := ev, fi := fi, qc := qc, tc := tc, src := src),
+               struct_pack(b := bits, p := CASE src WHEN 'FOLDSEEK_SPROT' THEN 3 WHEN 'FOLD3DI_SPROT' THEN 2 ELSE 1 END, fi := fi)
+           ) AS best
     FROM (
         SELECT * FROM raw_ec4_sprot
         UNION ALL
@@ -880,6 +899,12 @@ COPY (
     INNER JOIN read_parquet('{B2_FROZEN_PQ}') b ON e.fam_id = b.fam_id AND b.arm = 'real'
     INNER JOIN sb_t s ON e.fam_id = s.fam_id AND s.part = 'sealed'
     WHERE e.statement = b.statement AND ABS(e.score - b.score) > 0.001
+    UNION ALL
+    SELECT 'parity_sb_sealed_ec3_score_diff_gt_01', COUNT(*)::BIGINT
+    FROM read_parquet('{out_ec3_pq}') e
+    INNER JOIN read_parquet('{B2_FROZEN_PQ}') b ON e.fam_id = b.fam_id AND b.arm = 'real'
+    INNER JOIN sb_t s ON e.fam_id = s.fam_id AND s.part = 'sealed'
+    WHERE e.statement = b.statement AND ABS(e.score - b.score) > 0.01
     UNION ALL
     SELECT 'parity_p2_sealed_ec4_in_4e1', COUNT(*)::BIGINT FROM read_parquet('{out_ec4_pq}') e INNER JOIN p2_t p ON e.fam_id = p.fam_id WHERE p.part = 'sealed'
     UNION ALL
