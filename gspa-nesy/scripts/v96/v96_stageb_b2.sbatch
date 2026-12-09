@@ -21,4 +21,4 @@ mkdir -p "$TMPDIR"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 /project/k10018/sw/envs/eq-biodt-revision/bin/python -u \
-    /scratch/project/k10018/gspa-v3/gspa-v9.6/scripts/v96_stageb_b2_chem_recal.py "$@"
+    /scratch/project/k10018/gspa-v3/gspa-v9.6/scripts/v96_stageb_b2_chem_recal.py
