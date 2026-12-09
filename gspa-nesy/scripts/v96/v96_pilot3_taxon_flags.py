@@ -245,10 +245,10 @@ SELECT
     COALESCE(class_gtdb, '') AS class_gtdb,
     COALESCE(order_gtdb, '') AS order_gtdb,
     COALESCE(species_gtdb, '') AS species_gtdb,
-    COALESCE(completeness, -1.0) AS completeness,
-    COALESCE(contamination, -1.0) AS contamination,
+    CASE WHEN completeness IS NULL OR isnan(completeness) THEN -1.0 ELSE completeness END AS completeness,
+    CASE WHEN contamination IS NULL OR isnan(contamination) THEN -1.0 ELSE contamination END AS contamination,
     CASE
-        WHEN contamination < 0.0 THEN 'unassessed'
+        WHEN contamination IS NULL OR isnan(contamination) OR contamination < 0.0 THEN 'unassessed'
         WHEN contamination <= 1.0 THEN 'cont_le_1pct'
         WHEN contamination <= 5.0 THEN 'cont_1_to_5pct'
         ELSE 'cont_gt_5pct'
