@@ -20,8 +20,8 @@ WORK_TMP="/scratch/project/k10018/gspa-v3/gspa-v9.6/work/stage_b_b4c_multidom/_t
 mkdir -p "$WORK_TMP/merizo_src"
 trap 'rm -rf "$WORK_TMP"' EXIT
 
-# Extract ONLY Merizo python source (~1 MB) to check exact scipy/truncnorm/distance_matrix call sites
-tar -xzf "$MERIZO_BUNDLE" -C "$WORK_TMP/merizo_src" --wildcards 'Merizo/*.py' 'Merizo/*/*.py' 'Merizo/*/*/*.py'
+# Extract Merizo directory (~45 MB) into job-local TMPDIR to check exact scipy/truncnorm/distance_matrix call sites
+tar -xzf "$MERIZO_BUNDLE" -C "$WORK_TMP/merizo_src" Merizo
 
 # Run exact same Py3.11 env lookup as job 16550727 to verify factually whether real scipy or shim ran
 /project/k10018/sw/sqsh/with-sqsh "$PY_TMBED" - "$WORK_TMP/merizo_src/Merizo" "$WORK_TMP/scipy_audit.json" <<'PYEOF'
