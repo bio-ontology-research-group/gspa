@@ -336,7 +336,7 @@ WHERE b.fam_id IS NULL;
 COPY (
     SELECT
         f.flag_name,
-        CASE WHEN MAX(f.max_p) >= 0.70 THEN 'p_ge_70' ELSE 'p_50_to_70' END AS prob_band,
+        CASE WHEN f.max_p >= 0.70 THEN 'p_ge_70' ELSE 'p_50_to_70' END AS prob_band,
         COUNT(DISTINCT f.fam_id)::BIGINT AS n_banned_fams_dropped,
         SUM(f.n_genes)::BIGINT AS n_banned_genes_dropped
     FROM (
