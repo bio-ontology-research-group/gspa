@@ -37,7 +37,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 ROOT = Path("/scratch/project/k10018/gspa-v3")
-OUT_DIR = ROOT / "gspa-v9.6/work/stage_b_b4a_systems"
+OUT_DIR = ROOT / "gspa-v9.6/work/stage_b_b4a_systems_v2"
 DUCKDB = "/project/k10018/sw/bin/duckdb"
 
 TARGETS_SYS = ROOT / "gspa-v9.6/eval/stage_b/targets_systems.tsv"
@@ -48,11 +48,13 @@ B3_TARGETS = ROOT / "gspa-v9.6/eval/stage_b/targets_b3.tsv"
 
 V81_CANON = ROOT / "gspa-v8.1/release/v81_canon_amr_def_master.parquet"
 V81_PHMM = ROOT / "gspa-v8.1/release/v81_p_novel_profile_hmm_master.parquet"
+V72_SPEC = ROOT / "gspa-v7.2/release/v72_specialist_defense_and_expert.parquet"
+BRIDGE_PQ = ROOT / "gspa-v9.6/work/a01_crosswalk/v96_atlas_to_v951_bridge.parquet"
 V93_VOCAB = ROOT / "gspa-v9.3/release/v93_16p7m_fam_vocab.parquet"
 V93_OP = ROOT / "gspa-v9.3/release/v93_476k_fam_operon_edges_16p7m.parquet"
 
 SEED = 20261209
-PADLOC_NUM_SUFFIX = re.compile(r"_\d{5}$")
+PADLOC_NUM_SUFFIX = re.compile(r"_\d+$")
 MIN_SCORE_EMIT = 0.05
 TOP_K_PER_FAM = 5
 
@@ -98,9 +100,17 @@ def parse_system_labels(
             tok = tok.strip()
             if not tok:
                 continue
-            # Strip trailing _00001 numeric suffix while preserving _WP_... accessions
-            base = PADLOC_NUM_SUFFIX.sub("", tok)
+            # Strip '__<subunit>' (e.g. Lamassu-Fam__LmuB_..., Menshen__NsnA, Mokosh_TypeI__MkoA, Tiamat__TmtA_...)
+            base = tok.split("__", 1)[0].strip()
+            # Strip trailing _<digits> (e.g. mads_6 -> mads, retron_..._cluster2_1 -> ..._cluster2, GajA_00001 -> GajA)
+            # Preserves _WP_036366335.1 accessions (ends in .1, not _\d+$)
+            base = PADLOC_NUM_SUFFIX.sub("", base)
             cand = f"PADLOC:{base}"
+            if cand not in dev_vocab and "_" in base:
+                # Fallback for domain/subunit suffixes (e.g. bir_HNH -> bir, cas_csx13_N -> cas_csx13, cas_Cas5d -> cas)
+                b2 = base.rsplit("_", 1)[0]
+                if f"PADLOC:{b2}" in dev_vocab:
+                    cand = f"PADLOC:{b2}"
             all_lbls.add(cand)
             strict_lbls.add(cand)
 
@@ -154,6 +164,43 @@ def extract_duckdb_inputs(tmp_dir: Path, ddb_tmp: Path) -> dict[str, Path]:
     p_deg_pool = tmp_dir / "operon_node_pool.tsv"
     p_audit = tmp_dir / "safety_audit.tsv"
 
+    # Inspect V72_SPEC schema metadata only (0 rows read) to optionally include Bakta_Expert anchors on E/F/G
+    v72_union_sql = ""
+    v72_cols = pq.read_schema(V72_SPEC).names if V72_SPEC.exists() else []
+    print("  V72_SPEC schema:", v72_cols, flush=True)
+    if "fam_id" in v72_cols:
+        if "expert_title" in v72_cols:
+            v72_union_sql = f"""
+UNION ALL
+SELECT
+    COALESCE(br.v951_fam_id, s.fam_id) AS fam_id,
+    'V72_EXP' AS src_tbl,
+    0::INT AS has_df, '' AS df_name,
+    0::INT AS has_padloc, '' AS padloc_name,
+    0::INT AS has_amr, '' AS amr_type, 0::INT AS amr_strict_ok,
+    1::INT AS has_expert, COALESCE(CAST(s.expert_title AS VARCHAR), '') AS expert_title
+FROM read_parquet('{V72_SPEC}') s
+LEFT JOIN read_parquet('{BRIDGE_PQ}') br ON s.fam_id = br.atlas_fam_id
+WHERE COALESCE(CAST(s.expert_title AS VARCHAR), '') != ''
+"""
+        elif any(c in v72_cols for c in ("db", "source", "tool", "specialist_db")) and any(c in v72_cols for c in ("title", "product", "annotation", "hit_name", "description", "system_name")):
+            c_db = next(c for c in ("db", "source", "tool", "specialist_db") if c in v72_cols)
+            c_tit = next(c for c in ("title", "product", "annotation", "hit_name", "description", "system_name") if c in v72_cols)
+            v72_union_sql = f"""
+UNION ALL
+SELECT
+    COALESCE(br.v951_fam_id, s.fam_id) AS fam_id,
+    'V72_EXP' AS src_tbl,
+    0::INT AS has_df, '' AS df_name,
+    0::INT AS has_padloc, '' AS padloc_name,
+    0::INT AS has_amr, '' AS amr_type, 0::INT AS amr_strict_ok,
+    1::INT AS has_expert, COALESCE(CAST(s.{c_tit} AS VARCHAR), '') AS expert_title
+FROM read_parquet('{V72_SPEC}') s
+LEFT JOIN read_parquet('{BRIDGE_PQ}') br ON s.fam_id = br.atlas_fam_id
+WHERE LOWER(COALESCE(CAST(s.{c_db} AS VARCHAR), '')) LIKE '%expert%'
+  AND COALESCE(CAST(s.{c_tit} AS VARCHAR), '') != ''
+"""
+
     sql = f"""
 SET threads = 128;
 SET memory_limit = '310GB';
@@ -206,7 +253,7 @@ SELECT
 FROM read_parquet('{V81_PHMM}')
 WHERE COALESCE(has_antifam, 0) = 0
   AND (COALESCE(has_df, 0) = 1 OR COALESCE(has_padloc, 0) = 1 OR COALESCE(has_amrfinder_hmm, 0) = 1
-       OR COALESCE(has_dmnd_amrprot, 0) = 1 OR COALESCE(has_dmnd_expert, 0) = 1);
+       OR COALESCE(has_dmnd_amrprot, 0) = 1 OR COALESCE(has_dmnd_expert, 0) = 1){v72_union_sql};
 
 -- PHYSICALLY EXCLUDE ALL BANNED FAMILIES BEFORE ANY ANCHOR/EDGE READ!
 CREATE TEMP TABLE safe_anchors AS
