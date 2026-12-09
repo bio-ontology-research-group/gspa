@@ -84,6 +84,7 @@ EC3_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(?:-|n\d+|\d+)$")
 EC_BRACKET_RE = re.compile(r"\[EC:([^\]]+)\]")
 KO_RE = re.compile(r"K\d{5}")
 MOD_RE = re.compile(r"M\d{5}")
+GO_ROOTS = {"GO:0003674", "GO:0008150", "GO:0005575"}
 
 
 def sha256_file(path: Path) -> str:
@@ -1185,8 +1186,15 @@ def calibrate_and_validate_on_dev(
                 )
                 for dg in stmt_to_gos.get((st_key, pr["statement"]), []):
                     for anc in dag_anc.get(dg, {dg}):
+                        if anc in GO_ROOTS:
+                            continue
                         if pr["score"] > add_map.get(anc, 0.0):
                             add_map[anc] = pr["score"]
+            # Ensure upward monotonicity across any existing baseline children -> newly inserted ancestors
+            for c_go, c_p in list(add_map.items()):
+                for anc in dag_anc.get(c_go, ()):
+                    if anc in add_map and c_p > add_map[anc]:
+                        add_map[anc] = c_p
 
             bi_map = dict(add_map)
             vetoes = compute_veto_for_target(fp_use, nb_use, base_list, refs, params)
@@ -1361,10 +1369,17 @@ def emit_blind_predictions(
                     sc = float(pr["score"])
                     for dg in stmt_to_gos.get((st_key, pr["statement"]), []):
                         for anc in dag_anc.get(dg, {dg}):
+                            if anc in GO_ROOTS:
+                                continue
                             if sc > add_map.get(anc, 0.0):
                                 if anc not in add_map:
                                     n_add_new_go += 1
                                 add_map[anc] = sc
+                # Upward monotonicity closure across existing baseline children -> newly added non-root ancestors
+                for c_go, c_p in list(add_map.items()):
+                    for anc in dag_anc.get(c_go, ()):
+                        if anc in add_map and c_p > add_map[anc]:
+                            add_map[anc] = c_p
 
                 bi_map = dict(add_map)
                 vetoes = compute_veto_for_target(fp_use, nb_use, base_list, refs, params)
