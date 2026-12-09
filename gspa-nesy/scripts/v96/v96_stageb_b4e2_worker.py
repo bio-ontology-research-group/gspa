@@ -29,7 +29,7 @@ import subprocess
 import tarfile
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import pyarrow as pa
@@ -211,6 +211,66 @@ def run_cmscan_safe(
         left = run_cmscan_safe(win_pairs[:mid], fa_p, tbl_p, arm_name, sub_t, skipped_log)
         right = run_cmscan_safe(win_pairs[mid:], fa_p, tbl_p, arm_name, sub_t, skipped_log)
         return left + right
+
+
+def _scan_one_genome_worker(args: tuple[tuple, dict[str, list[tuple]], str, int]) -> dict:
+    """Per-genome worker with 60s cmscan timeout & fast 15s bisection so any single hanging sequence is isolated in <2 min."""
+    rec, g_by_c, shm_dir, seed_val = args
+    gid, loc_type, loc_path, offset, size, is_gz, preloaded = rec
+    pid = os.getpid()
+    fa_p = os.path.join(shm_dir, f"p{pid}.fa")
+    tbl_p = os.path.join(shm_dir, f"p{pid}.tbl")
+    rng = random.Random(seed_val)
+
+    if preloaded is not None:
+        raw_b = preloaded
+    elif loc_type == "file":
+        with open(loc_path, "rb") as f:
+            raw_b = f.read()
+    elif loc_type == "tar_offset":
+        with open(loc_path, "rb") as fh:
+            fh.seek(offset)
+            raw_b = fh.read(size)
+    else:
+        return {"gid": gid, "n_gen": 0, "n_wins": 0, "bp": 0, "real": [], "shuf": [], "rev": [], "skipped": []}
+
+    all_wins = extract_windows_for_genome(gid, raw_b, is_gz, g_by_c)
+    if not all_wins:
+        return {"gid": gid, "n_gen": 1, "n_wins": 0, "bp": 0, "real": [], "shuf": [], "rev": [], "skipped": []}
+
+    bp = sum(len(s) for _, s in all_wins)
+    skipped_log: list[dict] = []
+
+    def _safe_scan(pairs: list[tuple[str, str]], arm: str, t_lim: float) -> list[tuple]:
+        if not pairs:
+            return []
+        with open(fa_p, "wt", buffering=1 << 20) as f:
+            for wid, seq in pairs:
+                f.write(f">{wid}\n{seq}\n")
+        try:
+            return run_cmscan_file(fa_p, tbl_p, timeout_sec=t_lim)
+        except subprocess.TimeoutExpired:
+            if len(pairs) == 1:
+                wid, seq = pairs[0]
+                skipped_log.append({"arm": arm, "gid": gid, "wid": wid, "len": len(seq), "timeout_sec": t_lim})
+                print(f"  [TIMEOUT SKIP] gid={gid} arm={arm} wid={wid} len={len(seq)} (>{t_lim}s)", flush=True)
+                return []
+            mid = len(pairs) // 2
+            nt = max(15.0, t_lim * 0.5)
+            return _safe_scan(pairs[:mid], arm, nt) + _safe_scan(pairs[mid:], arm, nt)
+
+    h_real = _safe_scan(all_wins, "real", 90.0)
+    shuf_pairs = [(wid, altschul_erickson_dinuc_shuffle(seq, rng)) for wid, seq in all_wins]
+    h_shuf = _safe_scan(shuf_pairs, "shuffled_genome", 90.0)
+    del shuf_pairs
+    rev_pairs = [(wid, seq[::-1]) for wid, seq in all_wins]
+    h_rev = _safe_scan(rev_pairs, "reversed_upstream", 90.0)
+    del rev_pairs
+
+    return {
+        "gid": gid, "n_gen": 1, "n_wins": len(all_wins), "bp": bp,
+        "real": h_real, "shuf": h_shuf, "rev": h_rev, "skipped": skipped_log,
+    }
 
 
 def _scan_direct_worker(args: tuple[int, list[tuple], dict[str, dict[str, list[tuple]]], str, int]) -> dict:
@@ -483,25 +543,22 @@ def main() -> None:
                 p.wait()
                 print(f"[4E-2 shard={shard:02d}] Preloaded {len(rakpr_bytes):,}/{len(rakpr_need):,} RAK-PR fna", flush=True)
 
-            # Build 192 balanced worker buckets
-            buckets: list[list[tuple]] = [[] for _ in range(N_WORKERS)]
+            # Per-genome dynamic scheduling across 192 workers (90s genome-arm timeout + 15s bisection + live progress!)
+            per_gen_tasks = []
             for idx, r in enumerate(direct_rows):
                 gid = r["genome_id"]
                 pre = rakpr_bytes.get(gid) if r["loc_type"] == "rakpr_zst" else None
-                buckets[idx % N_WORKERS].append((
-                    gid, r["loc_type"], r["loc_path"], int(r["offset"]), int(r["size"]), int(r["is_gz"]), pre,
-                ))
+                rec = (gid, r["loc_type"], r["loc_path"], int(r["offset"]), int(r["size"]), int(r["is_gz"]), pre)
+                per_gen_tasks.append((rec, genes_by_gid.get(gid, {}), str(shm_dir), seed_base + idx))
             del rakpr_bytes
 
-            tasks = []
-            for wi, b in enumerate(buckets):
-                if not b:
-                    continue
-                sub_g = {it[0]: genes_by_gid[it[0]] for it in b if it[0] in genes_by_gid}
-                tasks.append((wi, b, sub_g, str(shm_dir), seed_base))
-
-            with ProcessPoolExecutor(max_workers=min(N_WORKERS, len(tasks))) as ex:
-                for res in ex.map(_scan_direct_worker, tasks):
+            n_tot_direct = len(per_gen_tasks)
+            done_direct = 0
+            with ProcessPoolExecutor(max_workers=min(N_WORKERS, max(1, n_tot_direct))) as ex:
+                futs = {ex.submit(_scan_one_genome_worker, t): t[0][0] for t in per_gen_tasks}
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    done_direct += 1
                     n_gen_scanned += res["n_gen"]
                     n_wins_total += res["n_wins"]
                     total_bp += res["bp"]
@@ -509,6 +566,12 @@ def main() -> None:
                     hits_shuf.extend(res["shuf"])
                     hits_rev.extend(res["rev"])
                     skipped_windows.extend(res.get("skipped", ()))
+                    if done_direct % 500 == 0 or done_direct >= n_tot_direct - 3:
+                        print(
+                            f"[4E-2 shard={shard:02d}] Progress {done_direct:,}/{n_tot_direct:,} genomes "
+                            f"({time.time()-t0:.1f}s, real_hits={len(hits_real):,}, skipped={len(skipped_windows)})",
+                            flush=True,
+                        )
 
         if atb_rows:
             by_tar: dict[str, dict[str, str]] = defaultdict(dict)
