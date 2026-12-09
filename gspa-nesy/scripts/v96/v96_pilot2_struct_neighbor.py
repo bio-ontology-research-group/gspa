@@ -67,6 +67,7 @@ EC2GO = ROOT / "gspa-v9.0/data/dgpp_ref/go_mapping/ec2go"
 KO_EC = ROOT / "gspa-v9.0/data/dgpp_ref/go_mapping/ko_ec.tsv"
 KEGG_LIST_KO = ROOT / "atlas-refinement-v2/in/refs/kegg_list_ko.tsv"
 KEGG_LINK_MOD = ROOT / "atlas-refinement-v2/in/refs/kegg_link_ko_module.tsv"
+KEGG_LINK_PW = ROOT / "atlas-refinement-v2/in/refs/kegg_link_ko_pathway.tsv"
 SPROT_META = ROOT / "gspa-ml-v5/refs/sprot_all_tax_ec_go.tsv.gz"
 
 # Pure structural hits & operon graph & v9.5.1 Core GO baseline
@@ -75,6 +76,7 @@ HUB_AUDIT_PQ = ROOT / "gspa-ml-v5/out/v5_c1_foldseek_template_hub_audit.parquet"
 V5_SPROT_PQ = ROOT / "gspa-ml-v5/out/v5_a1_planetary_3di_vs_sprot.parquet"
 V5_T1PROK_PQ = ROOT / "gspa-ml-v5/out/v5_a1_planetary_3di_vs_t1prok.parquet"
 OPERON_PQ = ROOT / "gspa-v9.3/release/v93_476k_fam_operon_edges_16p7m.parquet"
+V80_OPERON_PQ = ROOT / "gspa-v8.0/release/v80_planetary_operon_pairs.parquet"
 V95_CORE_GO = ROOT / "gspa-v9.5/release/v95_core_16p7m_family_go_ge20.parquet"
 
 EC4_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)\.(\d+)$")
@@ -190,6 +192,23 @@ def load_reference_maps() -> dict:
             mod_to_kos[md].add(ko)
             ko_to_mods[ko].add(md)
 
+    # Specific KEGG Pathways (map00xxx, <=80 KOs, excluding global overview maps map011xx/map012xx)
+    raw_pw_to_kos: dict[str, set[str]] = defaultdict(set)
+    with open(KEGG_LINK_PW) as f:
+        for ln in f:
+            ps = ln.rstrip("\n").split("\t")
+            if len(ps) < 2:
+                continue
+            ko = ps[0].replace("ko:", "").strip()
+            pw = ps[1].replace("path:", "").strip()
+            if KO_RE.match(ko) and pw.startswith("map") and not pw.startswith(("map011", "map012")):
+                raw_pw_to_kos[pw].add(ko)
+    pw_to_kos: dict[str, set[str]] = {pw: ks for pw, ks in raw_pw_to_kos.items() if 2 <= len(ks) <= 80}
+    ko_to_pws: dict[str, set[str]] = defaultdict(set)
+    for pw, ks in pw_to_kos.items():
+        for ko in ks:
+            ko_to_pws[ko].add(pw)
+
     # Build exact GO -> exclusive EC1 / EC3 map (for multi-domain-safe Structural Veto!)
     # Collect every EC directly mapped to a GO term in ec2go, then propagate descendants -> ancestors
     # so we know ALL EC1/EC3 classes subsumed under any GO term g!
@@ -282,6 +301,8 @@ def load_reference_maps() -> dict:
         "ko_to_ec3": ko_to_ec3,
         "mod_to_kos": mod_to_kos,
         "ko_to_mods": ko_to_mods,
+        "pw_to_kos": pw_to_kos,
+        "ko_to_pws": ko_to_pws,
         "go_excl_ec1": go_excl_ec1,
         "go_excl_ec3": go_excl_ec3,
         "sprot_ec": sprot_ec,
@@ -374,20 +395,47 @@ COPY (
       AND (COALESCE(a.ko_raw, '') != '' OR COALESCE(a.ec_raw, '') != '')
 ) TO '{p_t1}' (HEADER false, DELIMITER '\t');
 
--- 4. Operon neighbors for our 75,000 targets, joined ONLY to banlist-free anchors (no self, no banlist!)
+-- 4. Symmetric operon neighbors (v93 fwd+rev UNION v80_planetary_operon_pairs [topology cols only!]),
+--    joined ONLY to banlist-free anchors (no self, no banlist!)
 CREATE TEMP TABLE idx_to_fam AS
 SELECT fam16m_idx, fam_id FROM xw WHERE fam16m_idx IS NOT NULL;
 
+CREATE TEMP TABLE raw_op_edges AS
+SELECT tx.fam_id AS tg_fam_id, nf.fam_id AS nb_fam_id, e.weight::DOUBLE AS weight
+FROM read_parquet('{OPERON_PQ}') e
+INNER JOIN tgt_xw tx ON e.tg_fam16m = tx.fam16m_idx
+INNER JOIN idx_to_fam nf ON e.nb_fam16m = nf.fam16m_idx
+UNION ALL
+SELECT tx.fam_id AS tg_fam_id, nf.fam_id AS nb_fam_id, e.weight::DOUBLE AS weight
+FROM read_parquet('{OPERON_PQ}') e
+INNER JOIN tgt_xw tx ON e.nb_fam16m = tx.fam16m_idx
+INNER JOIN idx_to_fam nf ON e.tg_fam16m = nf.fam16m_idx
+UNION ALL
+SELECT tx.fam_id AS tg_fam_id, p.fam_b AS nb_fam_id,
+       LEAST(0.75, GREATEST(0.15, p.jaccard * 1.5 + 0.08 * ln(1.0 + p.n_clades)))::DOUBLE AS weight
+FROM read_parquet('{V80_OPERON_PQ}') p
+INNER JOIN tgt_xw tx ON p.fam_a = tx.fam_id
+WHERE p.n_clades >= 2
+UNION ALL
+SELECT tx.fam_id AS tg_fam_id, p.fam_a AS nb_fam_id,
+       LEAST(0.75, GREATEST(0.15, p.jaccard * 1.5 + 0.08 * ln(1.0 + p.n_clades)))::DOUBLE AS weight
+FROM read_parquet('{V80_OPERON_PQ}') p
+INNER JOIN tgt_xw tx ON p.fam_b = tx.fam_id
+WHERE p.n_clades >= 2;
+
+CREATE TEMP TABLE sym_op_edges AS
+SELECT tg_fam_id, nb_fam_id, MAX(weight) AS weight
+FROM raw_op_edges
+WHERE nb_fam_id != tg_fam_id
+GROUP BY 1, 2;
+
 COPY (
-    SELECT tx.fam_id AS tg_fam_id, nf.fam_id AS nb_fam_id, e.weight,
+    SELECT e.tg_fam_id, e.nb_fam_id, e.weight,
            COALESCE(a.ko_raw, '') AS nb_ko, COALESCE(a.ec_raw, '') AS nb_ec, COALESCE(a.kegg_mod_raw, '') AS nb_mod
-    FROM read_parquet('{OPERON_PQ}') e
-    INNER JOIN tgt_xw tx ON e.tg_fam16m = tx.fam16m_idx
-    INNER JOIN idx_to_fam nf ON e.nb_fam16m = nf.fam16m_idx
-    INNER JOIN anchors a ON nf.fam_id = a.fam_id
-    LEFT JOIN ban bn ON nf.fam_id = bn.fam_id
+    FROM sym_op_edges e
+    INNER JOIN anchors a ON e.nb_fam_id = a.fam_id
+    LEFT JOIN ban bn ON e.nb_fam_id = bn.fam_id
     WHERE bn.fam_id IS NULL
-      AND nf.fam_id != tx.fam_id
       AND (COALESCE(a.ko_raw, '') != '' OR COALESCE(a.kegg_mod_raw, '') != '')
 ) TO '{p_nb}' (HEADER false, DELIMITER '\t');
 
@@ -463,6 +511,7 @@ def build_fold_and_neighbor_profiles(paths: dict[str, Path], refs: dict) -> tupl
     ko_to_ec3 = refs["ko_to_ec3"]
     ko_to_ec4 = refs["ko_to_ec4"]
     ko_to_mods = refs["ko_to_mods"]
+    ko_to_pws = refs["ko_to_pws"]
 
     # Per-target fold accumulators:
     # ec3_acc[fid][ec3] = [max_bits, sum_bits, best_evalue, best_target, best_qcov, best_tcov, max_strict, max_act_ex, best_source, best_fident]
@@ -609,8 +658,9 @@ def build_fold_and_neighbor_profiles(paths: dict[str, Path], refs: dict) -> tupl
             "ec4_set_top": {e4 for e4, v in ec4s_in_top if v[0] >= best_ec4_bits - 40.0},
         }
 
-    # Aggregate operon neighbor modules per target (strictly banlist-free HMM/ref anchors!)
+    # Aggregate operon neighbor modules AND specific pathways per target (strictly banlist-free HMM/ref anchors!)
     nb_mod_votes: dict[str, dict[str, list]] = defaultdict(dict)  # fid -> mod_id -> [n_nb_fams, sum_weight, set(nb_kos)]
+    nb_pw_votes: dict[str, dict[str, list]] = defaultdict(dict)   # fid -> pw_id -> [n_nb_fams, sum_weight, set(nb_kos)]
     nb_ec1s: dict[str, set[str]] = defaultdict(set)
     nb_ec3s: dict[str, set[str]] = defaultdict(set)
     n_nb_edges = 0
@@ -621,8 +671,10 @@ def build_fold_and_neighbor_profiles(paths: dict[str, Path], refs: dict) -> tupl
             nb_ko_raw, nb_ec_raw, nb_mod_raw = ps[3], ps[4], ps[5]
             kos = set(KO_RE.findall(nb_ko_raw)) if nb_ko_raw else set()
             mods = set(MOD_RE.findall(nb_mod_raw)) if nb_mod_raw else set()
+            pws: set[str] = set()
             for ko in kos:
                 mods |= ko_to_mods.get(ko, set())
+                pws |= ko_to_pws.get(ko, set())
                 e3s = ko_to_ec3.get(ko, set())
                 nb_ec3s[tg] |= e3s
                 for e3 in e3s:
@@ -641,14 +693,26 @@ def build_fold_and_neighbor_profiles(paths: dict[str, Path], refs: dict) -> tupl
                         cur[0] += 1
                         cur[1] += w
                         cur[2] |= kos
+            if pws:
+                dp = nb_pw_votes[tg]
+                for pw in pws:
+                    cur = dp.get(pw)
+                    if cur is None:
+                        dp[pw] = [1, w, set(kos)]
+                    else:
+                        cur[0] += 1
+                        cur[1] += w
+                        cur[2] |= kos
             n_nb_edges += 1
 
     nb_prof: dict[str, dict] = {}
-    for fid, dm in nb_mod_votes.items():
-        # Rank modules by (n_nb_fams, sum_weight)
-        ranked_m = sorted(dm.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))
+    all_nb_fids = set(nb_mod_votes.keys()) | set(nb_pw_votes.keys())
+    for fid in all_nb_fids:
+        ranked_m = sorted(nb_mod_votes.get(fid, {}).items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))
+        ranked_p = sorted(nb_pw_votes.get(fid, {}).items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))
         nb_prof[fid] = {
             "modules": ranked_m,
+            "pathways": ranked_p,
             "nb_ec1s": nb_ec1s.get(fid, set()),
             "nb_ec3s": nb_ec3s.get(fid, set()),
         }
@@ -717,25 +781,20 @@ def predict_typed_for_target(
             "n_neighbour_votes": 0,
         })
 
-    # 2. EXACT_ACTIVITY_CONTEXT_X_STRUCTURE (Fold EC3 ∩ Neighbor KEGG Module -> KO & EC4)
+    # 2. EXACT_ACTIVITY_CONTEXT_X_STRUCTURE (Fold EC3 ∩ Neighbor KEGG Module / Specific Pathway -> KO & EC4)
+    pw_to_kos = refs["pw_to_kos"]
     if (
         np_data is not None
         and fp["top_bits"] >= params["cx_min_fold_bits"]
         and fp["ec3_purity"] >= params["cx_min_fold_purity"]
     ):
-        best_cx = None  # (priority_score, ko, ec4_or_None, n_votes, lock_type, mod_id)
-        for mod_id, (n_votes, sum_w, nb_kos_present) in np_data["modules"]:
-            if n_votes < params["cx_min_nb_votes"] or sum_w < params["cx_min_nb_weight"]:
-                continue
-            mod_kos = mod_to_kos.get(mod_id, set())
-            if not mod_kos:
-                continue
-            # All KOs in this module whose EC3 matches the target's top fold EC3
-            cands = [ko for ko in mod_kos if fp["top_ec3"] in ko_to_ec3.get(ko, set())]
+        best_cx = None  # (priority, ko, ec4_or_None, n_votes, lock_type, ctx_id, ec4_agree, channel)
+
+        def consider_context(ctx_id: str, ctx_kos: set[str], n_votes: int, sum_w: float, nb_kos_present: set[str], channel: str):
+            nonlocal best_cx
+            cands = [ko for ko in ctx_kos if fp["top_ec3"] in ko_to_ec3.get(ko, set())]
             if not cands:
-                continue
-            # Missing-step preference: exclude KOs already present in the immediate operon neighbors
-            # unless all candidates are already present
+                return
             missing_cands = [ko for ko in cands if ko not in nb_kos_present]
             active_cands = missing_cands if missing_cands else cands
 
@@ -744,34 +803,44 @@ def predict_typed_for_target(
             if len(active_cands) == 1:
                 chosen_ko = active_cands[0]
                 lock_type = "UNIQUE_MISSING" if (missing_cands and len(cands) > 1) else "UNIQUE_SLOT"
-            elif fp["best_ec4"] is not None and fp["best_ec4_bits"] >= params["cx_ec4_tiebreak_bits"]:
-                # Disambiguate rival KOs sharing EC3 using clean fold EC4 match!
+            elif channel != "MOD_TIGHT1" and fp["best_ec4"] is not None and fp["best_ec4_bits"] >= params["cx_ec4_tiebreak_bits"]:
                 ec4_cands = [ko for ko in active_cands if fp["best_ec4"] in ko_to_ec4.get(ko, set())]
                 if len(ec4_cands) == 1:
                     chosen_ko = ec4_cands[0]
                     lock_type = "EC4_LOCK"
-
-            if chosen_ko is not None:
-                # Check if fold EC4 also directly agrees with chosen_ko (extra confidence!)
-                ko_e4s = ko_to_ec4.get(chosen_ko, set())
-                ec4_agree = bool(fp["best_ec4"] and fp["best_ec4"] in ko_e4s)
-                prio = (
-                    1 if lock_type == "UNIQUE_SLOT" else (0.9 if lock_type == "UNIQUE_MISSING" else 0.8),
-                    1 if ec4_agree else 0,
-                    n_votes,
-                    sum_w,
+            if chosen_ko is None:
+                return
+            ko_e4s = ko_to_ec4.get(chosen_ko, set())
+            ec4_agree = bool(fp["best_ec4"] and fp["best_ec4"] in ko_e4s)
+            ch_rank = 3 if channel == "MOD_GE2" else (2 if channel == "MOD_TIGHT1" else 1)
+            lt_rank = 1.0 if lock_type == "UNIQUE_SLOT" else (0.9 if lock_type == "UNIQUE_MISSING" else 0.8)
+            prio = (ch_rank, lt_rank, 1 if ec4_agree else 0, n_votes, sum_w)
+            if best_cx is None or prio > best_cx[0]:
+                uniq_ec4 = next(iter(ko_e4s)) if len(ko_e4s) == 1 else (
+                    fp["best_ec4"] if (fp["best_ec4"] and fp["best_ec4"] in ko_e4s) else None
                 )
-                if best_cx is None or prio > best_cx[0]:
-                    uniq_ec4 = next(iter(ko_e4s)) if len(ko_e4s) == 1 else (
-                        fp["best_ec4"] if (fp["best_ec4"] and fp["best_ec4"] in ko_e4s) else None
-                    )
-                    best_cx = (prio, chosen_ko, uniq_ec4, n_votes, lock_type, mod_id, ec4_agree)
+                best_cx = (prio, chosen_ko, uniq_ec4, n_votes, lock_type, ctx_id, ec4_agree, channel)
+
+        for mod_id, (n_votes, sum_w, nb_kos_present) in np_data["modules"]:
+            mod_kos = mod_to_kos.get(mod_id, set())
+            if not mod_kos:
+                continue
+            if n_votes >= params["cx_min_nb_votes"] and sum_w >= params["cx_min_nb_weight"]:
+                consider_context(mod_id, mod_kos, n_votes, sum_w, nb_kos_present, "MOD_GE2")
+            elif n_votes == 1 and sum_w >= params["cx_tight1_min_weight"]:
+                consider_context(mod_id, mod_kos, n_votes, sum_w, nb_kos_present, "MOD_TIGHT1")
+
+        for pw_id, (n_votes, sum_w, nb_kos_present) in np_data.get("pathways", []):
+            if n_votes < params["cx_pw_min_nb_votes"] or sum_w < params["cx_pw_min_weight"]:
+                continue
+            pw_kos = pw_to_kos.get(pw_id, set())
+            if pw_kos:
+                consider_context(pw_id, pw_kos, n_votes, sum_w, nb_kos_present, "PW_GE2")
 
         if best_cx is not None:
-            _, chosen_ko, uniq_ec4, n_votes, lock_type, mod_id, ec4_agree = best_cx
-            v_tier = "ge3" if n_votes >= 3 else "2"
+            _, chosen_ko, uniq_ec4, n_votes, lock_type, ctx_id, ec4_agree, channel = best_cx
             b_tier = "hi" if fp["top_bits"] >= 300.0 else "lo"
-            cal_key = f"{lock_type}|{int(ec4_agree)}|{v_tier}|{b_tier}"
+            cal_key = f"{channel}|{lock_type}|{int(ec4_agree)}|{b_tier}"
             sc_ko = params["cx_cal"].get(cal_key, params["cx_cal"]["default"])
             if sc_ko >= params["cx_min_calibrated_score"]:
                 out.append({
@@ -779,7 +848,7 @@ def predict_typed_for_target(
                     "statement_kind": "KO",
                     "statement": chosen_ko,
                     "score": sc_ko,
-                    "evidence_source": f"{fp['source']}+OPERON_{mod_id}_{lock_type}",
+                    "evidence_source": f"{fp['source']}+OPERON_{channel}_{ctx_id}_{lock_type}",
                     "fold_hit_id": fp["best_target"],
                     "fold_evalue": fp["best_evalue"],
                     "n_neighbour_votes": n_votes,
@@ -790,7 +859,7 @@ def predict_typed_for_target(
                         "statement_kind": "EC",
                         "statement": uniq_ec4,
                         "score": sc_ko,
-                        "evidence_source": f"{fp['source']}+OPERON_{mod_id}_{lock_type}",
+                        "evidence_source": f"{fp['source']}+OPERON_{channel}_{ctx_id}_{lock_type}",
                         "fold_hit_id": fp["best_target"],
                         "fold_evalue": fp["best_evalue"],
                         "n_neighbour_votes": n_votes,
@@ -913,8 +982,11 @@ def calibrate_and_validate_on_dev(
         "cx_min_fold_purity": 0.55,
         "cx_min_nb_votes": 2,
         "cx_min_nb_weight": 0.25,
+        "cx_tight1_min_weight": 0.35,
+        "cx_pw_min_nb_votes": 2,
+        "cx_pw_min_weight": 0.30,
         "cx_ec4_tiebreak_bits": 180.0,
-        "cx_min_calibrated_score": 0.50,
+        "cx_min_calibrated_score": 0.55,
         "chem_cal": {"default": 0.65},
         "cx_cal": {"default": 0.65},
         # Veto params to be grid-searched on dev_train below
@@ -967,11 +1039,11 @@ def calibrate_and_validate_on_dev(
         for pr in preds:
             if pr["assertion_type"] == "EXACT_ACTIVITY_CONTEXT_X_STRUCTURE" and pr["statement_kind"] == "KO":
                 src = pr["evidence_source"]
+                ch = "MOD_GE2" if "_MOD_GE2_" in src else ("MOD_TIGHT1" if "_MOD_TIGHT1_" in src else "PW_GE2")
                 lt = "UNIQUE_SLOT" if "UNIQUE_SLOT" in src else ("UNIQUE_MISSING" if "UNIQUE_MISSING" in src else "EC4_LOCK")
                 ec4_ag = 1 if (fp["best_ec4"] and fp["best_ec4"] in ko_to_ec4.get(pr["statement"], set())) else 0
-                vt = "ge3" if pr["n_neighbour_votes"] >= 3 else "2"
                 bt = "hi" if fp["top_bits"] >= 300.0 else "lo"
-                k = f"{lt}|{ec4_ag}|{vt}|{bt}"
+                k = f"{ch}|{lt}|{ec4_ag}|{bt}"
                 cx_bins[k][1] += 1
                 if pr["statement"] in tr["kos"]:
                     cx_bins[k][0] += 1
