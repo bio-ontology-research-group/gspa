@@ -84,7 +84,7 @@ def main() -> None:
     id_to_md5_len: dict[str, tuple[str, int]] = {}
     pdb_rows: list[dict] = []  # raw PDB entries before MD5 -> fam_id join
 
-    with tarfile.open(EQ_ANNOT_TAR, "r|") as tf:
+    with tarfile.open(EQ_ANNOT_TAR, "r") as tf:
         for m in tf:
             if not m.isfile():
                 continue
@@ -95,12 +95,12 @@ def main() -> None:
             ):
                 ef = tf.extractfile(m)
                 if ef is not None:
-                    n = parse_fasta_md5(io.TextIOWrapper(ef, encoding="ascii"), id_to_md5_len)
+                    n = parse_fasta_md5(ef.read().decode("ascii").splitlines(), id_to_md5_len)
                     print(f"  Parsed {name}: {n:,} seqs", flush=True)
             elif name == "eq-gpu-annot-20261030/inputs/dark_reps.faa.gz":
                 ef = tf.extractfile(m)
                 if ef is not None:
-                    with gzip.open(ef, "rt", encoding="ascii") as gz:
+                    with gzip.open(io.BytesIO(ef.read()), "rt", encoding="ascii") as gz:
                         n = parse_fasta_md5(gz, id_to_md5_len)
                     print(f"  Parsed {name}: {n:,} seqs", flush=True)
             elif (
@@ -112,7 +112,7 @@ def main() -> None:
                 ef = tf.extractfile(m)
                 if ef is None:
                     continue
-                with gzip.open(ef, "rt", encoding="ascii") as gz:
+                with gzip.open(io.BytesIO(ef.read()), "rt", encoding="ascii") as gz:
                     for r in csv.DictReader(gz, delimiter="\t"):
                         if r.get("status") != "ok":
                             continue
