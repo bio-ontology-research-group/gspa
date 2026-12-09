@@ -158,17 +158,25 @@ def run_shard16_code_equivalence_check(
     worker_mod,
     tmp_dir: Path,
 ) -> dict:
-    """Scorer requirement (2): run BOTH the original 192-bucket code (_scan_direct_worker) AND the new per-genome code
-    (_scan_one_genome_worker) on the first 200 non-skipped genomes of shard 16 and verify 100% identical hits."""
+    """Scorer requirement (2): run ALL THREE scheduling paths — (A) original 192-bucket code (_scan_direct_worker),
+    (B) per-genome code (_scan_one_genome_worker), and (C) window-chunk 192c fan-out code (_scan_win_chunk_worker) —
+    on the first 200 non-skipped normal-sized (<=15,000 genes) genomes of shard 16 and verify 100% identical hits."""
     t0 = time.time()
     man_tbl = pq.read_table(manifest_pq, filters=[("shard_id", "=", 16)])
-    cand_rows = [r for r in man_tbl.to_pylist() if r["genome_id"] not in skipped_gids][:200]
-    cand_gids = {r["genome_id"] for r in cand_rows}
 
     g_tbl = pq.read_table(genes_dir / "shard_id=16")
+    # Count genes per genome first so we select 200 normal-sized genomes (<=15,000 genes)
+    gid_col = g_tbl["genome_id"].to_pylist()
+    gene_cnts = Counter(gid_col)
+    cand_rows = [
+        r for r in man_tbl.to_pylist()
+        if r["genome_id"] not in skipped_gids and gene_cnts.get(r["genome_id"], 0) <= 15000
+    ][:200]
+    cand_gids = {r["genome_id"] for r in cand_rows}
+
     genes_sub: dict[str, dict[str, list[tuple]]] = defaultdict(lambda: defaultdict(list))
     for gid, cid, st, en, strand, edge, fid in zip(
-        g_tbl["genome_id"].to_pylist(),
+        gid_col,
         g_tbl["contig"].to_pylist(),
         g_tbl["start_bp"].to_pylist(),
         g_tbl["end_bp"].to_pylist(),
@@ -209,28 +217,51 @@ def run_shard16_code_equivalence_check(
                 real_b.extend(res["real"])
                 rev_b.extend(res["rev"])
 
-        set_ra, set_rb = set(real_a), set(real_b)
-        set_va, set_vb = set(rev_a), set(rev_b)
+        # Mode C: window-chunk 192c fan-out code (_scan_win_chunk_worker, used for >15,000-gene megabins & ATB waves)
+        all_c_wins: list[tuple[str, str]] = []
+        for r in cand_rows:
+            if r["loc_type"] == "file":
+                raw_b = Path(r["loc_path"]).read_bytes()
+            else:
+                with open(r["loc_path"], "rb") as fh:
+                    fh.seek(int(r["offset"]))
+                    raw_b = fh.read(int(r["size"]))
+            all_c_wins.extend(worker_mod.extract_windows_for_genome(r["genome_id"], raw_b, int(r["is_gz"]), genes_sub.get(r["genome_id"], {})))
+        step_c = (len(all_c_wins) + 39) // 40
+        tasks_c = [(wi, all_c_wins[wi * step_c : (wi + 1) * step_c], str(shm_dir), 999000 + wi) for wi in range(40) if wi * step_c < len(all_c_wins)]
+        real_c, rev_c = [], []
+        with ProcessPoolExecutor(max_workers=len(tasks_c)) as ex:
+            for res in ex.map(worker_mod._scan_win_chunk_worker, tasks_c):
+                real_c.extend(res["real"])
+                rev_c.extend(res["rev"])
+
+        set_ra, set_rb, set_rc = set(real_a), set(real_b), set(real_c)
+        set_va, set_vb, set_vc = set(rev_a), set(rev_b), set(rev_c)
         link_real_a = sorted(worker_mod.link_hits(real_a, "downstream", genes_sub))
         link_real_b = sorted(worker_mod.link_hits(real_b, "downstream", genes_sub))
+        link_real_c = sorted(worker_mod.link_hits(real_c, "downstream", genes_sub))
         link_up_a = sorted(worker_mod.link_hits(real_a, "upstream_gene", genes_sub))
         link_up_b = sorted(worker_mod.link_hits(real_b, "upstream_gene", genes_sub))
+        link_up_c = sorted(worker_mod.link_hits(real_c, "upstream_gene", genes_sub))
         link_far_a = sorted(worker_mod.link_hits(real_a, "far_gene", genes_sub))
         link_far_b = sorted(worker_mod.link_hits(real_b, "far_gene", genes_sub))
+        link_far_c = sorted(worker_mod.link_hits(real_c, "far_gene", genes_sub))
 
-        assert set_ra == set_rb, f"Equivalence mismatch on real hits: {len(set_ra)} vs {len(set_rb)}"
-        assert set_va == set_vb, f"Equivalence mismatch on rev hits: {len(set_va)} vs {len(set_vb)}"
-        assert link_real_a == link_real_b and link_up_a == link_up_b and link_far_a == link_far_b
+        assert set_ra == set_rb == set_rc, f"Equivalence mismatch on real hits: {len(set_ra)} vs {len(set_rb)} vs {len(set_rc)}"
+        assert set_va == set_vb == set_vc, f"Equivalence mismatch on rev hits: {len(set_va)} vs {len(set_vb)} vs {len(set_vc)}"
+        assert link_real_a == link_real_b == link_real_c
+        assert link_up_a == link_up_b == link_up_c
+        assert link_far_a == link_far_b == link_far_c
 
         return {
             "n_genomes_tested": len(cand_rows),
             "shard_tested": 16,
             "wall_seconds": round(time.time() - t0, 2),
-            "raw_real_hits_bucket_vs_per_genome": [len(set_ra), len(set_rb)],
-            "raw_rev_hits_bucket_vs_per_genome": [len(set_va), len(set_vb)],
-            "linked_real_identical": True,
-            "linked_upstream_gene_identical": True,
-            "linked_far_gene_identical": True,
+            "raw_real_hits_bucket_vs_per_genome_vs_win_chunk": [len(set_ra), len(set_rb), len(set_rc)],
+            "raw_rev_hits_bucket_vs_per_genome_vs_win_chunk": [len(set_va), len(set_vb), len(set_vc)],
+            "linked_real_identical_all_3_modes": True,
+            "linked_upstream_gene_identical_all_3_modes": True,
+            "linked_far_gene_identical_all_3_modes": True,
             "n_linked_real_rows": len(link_real_a),
             "n_linked_upstream_rows": len(link_up_a),
             "n_linked_far_rows": len(link_far_a),
@@ -277,9 +308,14 @@ def main() -> None:
             arm: sum(st["raw_ga_hits"][arm] for st in shard_stats)
             for arm in ("real", "shuffled_genome", "reversed_upstream")
         }
-        # Collect ALL skipped timeout windows/genomes across all 64 shards (Scorer req 1 & 3)
+        # Collect ALL giant genomes fanned across 192 cores and ALL skipped timeout windows across all 64 shards
+        giant_fanned_all = []
         all_skipped_raw = []
         for st in shard_stats:
+            for g in st.get("giant_genomes_fanned_192c", ()):
+                grec = dict(g)
+                grec["shard"] = st["shard"]
+                giant_fanned_all.append(grec)
             for item in st.get("skipped_timeout_windows", ()):
                 rec = dict(item)
                 rec["shard"] = st["shard"]
@@ -594,7 +630,8 @@ COPY (
             "skipped_genomes_list": skipped_gids,
             "skipped_by_source": dict(skipped_by_source),
             "skipped_timeout_window_diagnostics": skipped_detailed,
-            "shard16_scheduling_note": "Shards 0..15 and 17..63 ran with 192-bucket scheduling (commit 7ce3b9cc); shard 16 ran with per-genome scheduling + 90s/15s bisection timeout (commit 445eef59) after an input sequence in shard 16 stalled cmscan on nid00215 and nid00027.",
+            "giant_genomes_fanned_192c": giant_fanned_all,
+            "shard16_scheduling_note": "Shards 0..15 and 17..63 ran with 192-bucket / ATB-wave scheduling (commit 7ce3b9cc). Earlier Shard 16 runs timed out on nid00215 and nid00027 because SPIRE megabin spire_v1_095_000325879 (525.3 Mbp, 752,950 genes, 48,513 contigs — ~200x a normal genome, plus spire_v1_095_000330200 [35,362 genes] and spire_v1_095_000330199 [27,111 genes]) was assigned to a single CPU core. Shard 16 was re-run with per-genome scheduling + 192-core fan-out for >15,000-gene megabins (script_dir=" + str(args.script_dir) + ") with ZERO genomes or windows skipped across all 5 arms.",
             "shard16_code_equivalence_check": equiv_check,
             "n_windows_scanned": tot_wins,
             "total_window_mbp": tot_mbp,

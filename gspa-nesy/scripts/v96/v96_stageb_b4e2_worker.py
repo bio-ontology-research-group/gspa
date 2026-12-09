@@ -214,7 +214,7 @@ def run_cmscan_safe(
 
 
 def _scan_one_genome_worker(args: tuple[tuple, dict[str, list[tuple]], str, int]) -> dict:
-    """Per-genome worker with 60s cmscan timeout & fast 15s bisection so any single hanging sequence is isolated in <2 min."""
+    """Per-genome worker (no timeout skipping; giant >15,000-gene megabins are fanned across 192 cores separately)."""
     rec, g_by_c, shm_dir, seed_val = args
     gid, loc_type, loc_path, offset, size, is_gz, preloaded = rec
     pid = os.getpid()
@@ -241,30 +241,20 @@ def _scan_one_genome_worker(args: tuple[tuple, dict[str, list[tuple]], str, int]
     bp = sum(len(s) for _, s in all_wins)
     skipped_log: list[dict] = []
 
-    def _safe_scan(pairs: list[tuple[str, str]], arm: str, t_lim: float) -> list[tuple]:
+    def _safe_scan(pairs: list[tuple[str, str]], arm: str) -> list[tuple]:
         if not pairs:
             return []
         with open(fa_p, "wt", buffering=1 << 20) as f:
             for wid, seq in pairs:
                 f.write(f">{wid}\n{seq}\n")
-        try:
-            return run_cmscan_file(fa_p, tbl_p, timeout_sec=t_lim)
-        except subprocess.TimeoutExpired:
-            if len(pairs) == 1:
-                wid, seq = pairs[0]
-                skipped_log.append({"arm": arm, "gid": gid, "wid": wid, "len": len(seq), "timeout_sec": t_lim})
-                print(f"  [TIMEOUT SKIP] gid={gid} arm={arm} wid={wid} len={len(seq)} (>{t_lim}s)", flush=True)
-                return []
-            mid = len(pairs) // 2
-            nt = max(15.0, t_lim * 0.5)
-            return _safe_scan(pairs[:mid], arm, nt) + _safe_scan(pairs[mid:], arm, nt)
+        return run_cmscan_file(fa_p, tbl_p, timeout_sec=None)
 
-    h_real = _safe_scan(all_wins, "real", 90.0)
+    h_real = _safe_scan(all_wins, "real")
     shuf_pairs = [(wid, altschul_erickson_dinuc_shuffle(seq, rng)) for wid, seq in all_wins]
-    h_shuf = _safe_scan(shuf_pairs, "shuffled_genome", 90.0)
+    h_shuf = _safe_scan(shuf_pairs, "shuffled_genome")
     del shuf_pairs
     rev_pairs = [(wid, seq[::-1]) for wid, seq in all_wins]
-    h_rev = _safe_scan(rev_pairs, "reversed_upstream", 90.0)
+    h_rev = _safe_scan(rev_pairs, "reversed_upstream")
     del rev_pairs
 
     return {
@@ -514,6 +504,7 @@ def main() -> None:
         hits_shuf: list[tuple] = []
         hits_rev: list[tuple] = []
         skipped_windows: list[dict] = []
+        giant_fanned_log: list[dict] = []
         n_gen_scanned = 0
         n_wins_total = 0
         total_bp = 0
@@ -543,9 +534,66 @@ def main() -> None:
                 p.wait()
                 print(f"[4E-2 shard={shard:02d}] Preloaded {len(rakpr_bytes):,}/{len(rakpr_need):,} RAK-PR fna", flush=True)
 
-            # Per-genome dynamic scheduling across 192 workers (90s genome-arm timeout + 15s bisection + live progress!)
+            # Fan out giant megabins (>15,000 genes, e.g. 525 Mbp / 752,950-gene spire_v1_095_000325879) across ALL 192 cores
+            # so ZERO genomes or windows ever hang a single core or get skipped!
+            giant_rows = []
+            normal_rows = []
+            for r in direct_rows:
+                gid = r["genome_id"]
+                ng = sum(len(gl) for gl in genes_by_gid.get(gid, {}).values())
+                if ng > 15000:
+                    giant_rows.append((r, ng))
+                else:
+                    normal_rows.append(r)
+
+            if giant_rows:
+                for gidx, (r, ng) in enumerate(giant_rows):
+                    gid = r["genome_id"]
+                    tg0 = time.time()
+                    if r["loc_type"] == "rakpr_zst":
+                        raw_b = rakpr_bytes.get(gid, b"")
+                    elif r["loc_type"] == "file":
+                        raw_b = Path(r["loc_path"]).read_bytes()
+                    else:
+                        with open(r["loc_path"], "rb") as fh:
+                            fh.seek(int(r["offset"]))
+                            raw_b = fh.read(int(r["size"]))
+                    g_wins = extract_windows_for_genome(gid, raw_b, int(r["is_gz"]), genes_by_gid.get(gid, {}))
+                    n_gen_scanned += 1
+                    n_w = len(g_wins)
+                    if n_w:
+                        step = (n_w + N_WORKERS - 1) // N_WORKERS
+                        gtasks = [
+                            (wi, g_wins[wi * step : (wi + 1) * step], str(shm_dir), seed_base + 500000 + gidx * 200 + wi)
+                            for wi in range(N_WORKERS)
+                            if wi * step < n_w
+                        ]
+                        del g_wins
+                        with ProcessPoolExecutor(max_workers=len(gtasks)) as ex:
+                            for res in ex.map(_scan_win_chunk_worker, gtasks):
+                                n_wins_total += res["n_wins"]
+                                total_bp += res["bp"]
+                                hits_real.extend(res["real"])
+                                hits_shuf.extend(res["shuf"])
+                                hits_rev.extend(res["rev"])
+                    g_sec = round(time.time() - tg0, 2)
+                    giant_fanned_log.append({
+                        "genome_id": gid,
+                        "source_db": r["source_db"],
+                        "n_genes": ng,
+                        "n_windows": n_w,
+                        "compressed_bytes": int(r["size"]),
+                        "wall_seconds_192c": g_sec,
+                    })
+                    print(
+                        f"[4E-2 shard={shard:02d}] Giant genome {gid} ({ng:,} genes, {n_w:,} wins) fanned across 192c in {g_sec:.1f}s "
+                        f"(real_hits_cum={len(hits_real):,})",
+                        flush=True,
+                    )
+
+            # Per-genome dynamic scheduling across 192 workers for normal-sized genomes (0 skipped!)
             per_gen_tasks = []
-            for idx, r in enumerate(direct_rows):
+            for idx, r in enumerate(normal_rows):
                 gid = r["genome_id"]
                 pre = rakpr_bytes.get(gid) if r["loc_type"] == "rakpr_zst" else None
                 rec = (gid, r["loc_type"], r["loc_path"], int(r["offset"]), int(r["size"]), int(r["is_gz"]), pre)
@@ -657,6 +705,7 @@ def main() -> None:
             "total_mbp": round(total_bp / 1e6, 2),
             "raw_ga_hits": {"real": len(hits_real), "shuffled_genome": len(hits_shuf), "reversed_upstream": len(hits_rev)},
             "linked_rows_by_arm": dict(arm_link_counts),
+            "giant_genomes_fanned_192c": giant_fanned_log,
             "skipped_timeout_windows": skipped_windows,
             "out_parquet_bytes": out_pq.stat().st_size,
         }
