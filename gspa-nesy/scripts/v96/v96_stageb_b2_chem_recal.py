@@ -501,7 +501,7 @@ def fit_l2_logreg(X: np.ndarray, y: np.ndarray, l2: float = 1.0) -> np.ndarray:
 
 def predict_logreg(X: np.ndarray, w: np.ndarray) -> np.ndarray:
     z = np.clip(X @ w, -30.0, 30.0)
-    return 1.0 / (1.0 + np.exp(-z))
+    return np.clip(1.0 / (1.0 + np.exp(-z)), 0.01, 0.995)
 
 
 def fit_pav_isotonic(scores: np.ndarray, y: np.ndarray) -> list[tuple[float, float, float]]:
