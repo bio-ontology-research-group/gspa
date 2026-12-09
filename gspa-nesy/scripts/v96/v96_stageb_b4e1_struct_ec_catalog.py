@@ -358,7 +358,7 @@ def main() -> None:
     try:
         p2_params = json.loads(P2_FROZEN_PARAMS.read_text())
         b2_cal = json.loads(B2_FROZEN_CAL.read_text())
-        w_b2 = [float(x) for x in b2_cal["logreg_weights"]]
+        w_b2 = [float(x) for x in b2_cal["fitted_on_all_dev"]["logreg_weights"]]
         assert len(w_b2) == 16 and b2_cal["selected_model"] == "logreg_continuous"
 
         refs = build_ref_tsvs(tmp_dir)
