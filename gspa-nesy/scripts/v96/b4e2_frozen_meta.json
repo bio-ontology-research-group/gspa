@@ -1,0 +1,14 @@
+{
+  "checkpoint": "c_b4e2_riboswitch_207k",
+  "checkpoint_verdict": "GO-WITH-CHANGES",
+  "required_changes_applied": {
+    "change_1_rfam_model_count": "Corrected '44-model' to 58 models (curated panel v96_riboswitch_panel_curated.tsv and v96_riboswitches.cm hold 58 models, all 58 represented in b4e2_layerB_riboswitch_207k.parquet).",
+    "change_2_keep_gene_level_hits": "Preserved all 64 per-shard gene-level hit parquets and 64 per-shard stats JSONs (~33 MB) as one SHA-256-verified archive b4e2_shards_hits_and_stats.tar.gz (+ manifest) inside the frozen folder before deleting loose scratch shards_hits/.",
+    "change_3_total_cost": "Recorded full cost 21.30 node-hours across 72 jobs (including 1.79 node-hours of failed/cancelled attempts; 19.16 node-hours successful worker scan time only) in FROZEN.json and score request.",
+    "change_4_three_code_versions": "Recorded all 3 commits and worker SHA-256s (7ce3b9cc for 63 shards, ca0cc49a for Shard 16, 62fb252b for Stage 3 aggregate) and disclosed that the 3-mode equivalence check ran the final code's copy of _scan_direct_worker rather than the 7ce3b9cc file directly.",
+    "change_5_real_arm_statements_only": "Explicitly documented that ONLY arm == 'real' rows are statements (and readers must filter passes_conservation_gate == true; 228,126/283,105 real rows fail conservation yet carry scores >= 0.50); the other 4 arms are controls in the same file (upstream_gene carries scores up to 0.96).",
+    "change_6_unnamed_species_sensitivity": "Computed and disclosed conservation sensitivity on real arm: 54,979 conserved families as built vs 39,489 with named GTDB species only vs 54,267 collapsing unnamed ATB genomes into one lineage.",
+    "change_7_giant_megabins_caveat": "Flagged the 3 giant SPIRE megabins (0 hits across 815,423 windows vs ~2,500 expected at ~0.31% catalog rate; empty GTDB taxonomy, ~1.4 genes/kbp) as unverified — non-bacterial DNA suspected but not independently proven.",
+    "change_8_pilot1_coverage_all_3_arms": "Reported Pilot 1 coverage overlap as coverage only alongside upstream_gene and far_gene control arms (computed without reading experimental truth)."
+  }
+}
