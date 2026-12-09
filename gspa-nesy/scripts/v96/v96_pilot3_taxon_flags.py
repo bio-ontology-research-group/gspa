@@ -1,32 +1,20 @@
 #!/usr/bin/env python3
-"""GSPA v9.6 Pilot 3 (A3, r2) — Taxon-2.0 Non-Destructive Lineage & Physiology Flag Audit on v9.5.1.
+"""GSPA v9.6 Pilot 3 (A3, r2 + GO-WITH-CHANGES) — Taxon-2.0 Non-Destructive Lineage & Physiology Flags on v9.5.1.
 
-100% read-only audit on frozen GSPA v9.5.1 (477,050 catalog genomes; 477,049 with >=1 called gene).
+100% read-only audit on frozen GSPA v9.5.1 (477,050 catalog genomes; 477,049 joinable; 1 SPIRE entry
+spire_v1_095_000684198 cannot be joined because its alt_id is a malformed concatenation of two broken halves).
 Never modifies v9.5.1 and is NEVER an input to Pilot 1 or Pilot 2.
 
-Incorporates all 9 required changes from c4-taxon-flags/verdict.md + ROBERT_DECISION.md:
-  1. Joins all_v8_genes/*.parquet + v951_eq_rakpr_722_genes.parquet on BOTH genome_id and alt_id
-     (fixes 92,063 SPIRE spire_mag_... genomes), with a hard assertion that every genome with
-     n_genes > 0 in v951_477k_genomes_meta.parquet matches >=1 gene.
-  2. Splits official GO constraints accurately:
-       - TAXON_FLAG_OFFICIAL_CYANOBACT_ONLY: NCBITaxon_1117 + NCBITaxon_Union_0000002 (Viridiplantae
-         or Cyanobacteria; 3 roots) -> flagged in non-Cyanobacteria (or Archaea).
-       - TAXON_FLAG_OFFICIAL_BACT_PLANTS_ONLY: NCBITaxon_Union_0000007 (Viridiplantae or Bacteria or
-         Euglenozoa; 6 roots) -> flagged ONLY in Archaea (0 bacterial genes wrongly flagged).
-  3. Drops the vacuous methanogenesis "0 violations" claim (records total v9.5.1 families >=0.50
-     per rule explicitly in audit JSON; methanogenesis has 0 families >=0.50 anywhere, methanogens included).
-  4. Stratifies cleanly by source_cohort (atb_stratified, gtdb_r232, empty_quarter_cultures,
-     empty_quarter_enrichment_bins, empty_quarter_mags, mgnify18, spire_v1) without calling GTDB MAGs.
-  5. Computes exact n_eligible_genomes per (flag_name, source_cohort) and rates per 1,000 eligible
-     genomes (accounting for 29,853/85,188 atb_stratified genomes lacking phylum labels, etc.).
-  6. Records factual contamination-bin counts without untested chimerism claims.
-  7. Uses neutral label in_exception_clade_list and includes p__Myxococcota_A (sporulation) and
-     entire class c__Halanaerobiia (monoderm/diderm exception list).
-  8. Removes all Pilot-2 sealed and decoy families (from public eval/pilot2_harness/targets_pilot2.tsv,
-     part IN ('sealed','decoy')) from v96_pilot3_taxon_flag_families.parquet (asserts 0 remain).
-  9. Renames TAXON_FLAG_ENDOSPORE -> TAXON_FLAG_SPORULATION, adds family total size
-     (n_total_genes_in_fam, n_total_genomes_in_fam, frac_genes_flagged), and includes all required
-     README_PROTOCOL.md columns (fam_id, assertion_type, statement, score, evidence_source, n_lineages).
+Incorporates all 9 changes from c4-taxon-flags + all 4 required changes from c4-taxon-flags-r2/verdict.md:
+  - Joins all 4 prediction tables (V95_CORE_GO, V95_T1_GO, V95_T2_GO, V951_RK_GO) including Tier-2
+    single-sequence entries via COALESCE(NULLIF(g.fam_id, ''), g.gene_uid), with a hard assertion
+    verifying every one of the 4 prediction tables links to >0 genes.
+  - Unambiguous alt_id mapping (only unique alt_ids) recovering all 92,063 joinable SPIRE spire_mag_...
+    genomes; reports the 1 unjoinable SPIRE entry transparently (not as gene-less).
+  - Splits eligible-genome rate denominators strictly by (flag_name, source_cohort, in_exception_clade_list).
+  - Adds explicit ge70_testable and ge90_testable booleans from full-catalog reachability (marking
+    SPORULATION, PEPTIDOGLYCAN_WALLESS, OFFICIAL_CYANOBACT_ONLY, OFFICIAL_BACT_PLANTS_ONLY as untestable at >=0.70).
+  - Removes all Pilot-2 sealed & decoy families from v96_pilot3_taxon_flag_families.parquet (asserts 0 remain).
 """
 from __future__ import annotations
 
@@ -41,8 +29,8 @@ from pathlib import Path
 
 ROOT = Path("/scratch/project/k10018/gspa-v3")
 OUT_DIR = ROOT / "gspa-v9.6/work/pilot3_taxon_flags"
-TMP_DIR = OUT_DIR / "_tmp_r2"
-DDB_TMP = OUT_DIR / "_tmp_ddb_r2"
+TMP_DIR = OUT_DIR / "_tmp_r2final"
+DDB_TMP = OUT_DIR / "_tmp_ddb_r2final"
 DUCKDB = "/project/k10018/sw/bin/duckdb"
 
 GO_DAG_TSV = ROOT / "gspa-v9.0/data/dgpp_ref/go-dag.tsv"
@@ -76,9 +64,6 @@ def build_flag_go_sets() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
             c, a = line.rstrip("\n").split("\t")[:2]
             anc_to_desc[a].add(c)
 
-    # Split official GO constraints cleanly:
-    #   - NCBITaxon_1117 (Cyanobacteria) + NCBITaxon_Union_0000002 (Viridiplantae or Cyanobacteria)
-    #   - NCBITaxon_Union_0000007 (Viridiplantae or Bacteria or Euglenozoa) -> Archaea-only flag!
     cyano_only_roots: set[str] = set()
     bact_plants_roots: set[str] = set()
     with open(GO_CONSTRAINTS) as f:
@@ -92,7 +77,6 @@ def build_flag_go_sets() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
             elif ps[2] == "NCBITaxon_Union_0000007":
                 bact_plants_roots.add(ps[0])
 
-    # Active rules evaluated for flags (methanogenesis checked separately for reachability only!)
     rule_roots: dict[str, set[str]] = {
         "TAXON_FLAG_OFFICIAL_CYANOBACT_ONLY": cyano_only_roots,
         "TAXON_FLAG_OFFICIAL_BACT_PLANTS_ONLY": bact_plants_roots,
@@ -122,7 +106,6 @@ def build_flag_go_sets() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         for r in roots:
             desc |= anc_to_desc.get(r, {r})
         reach_terms[flag_name] = desc
-        print(f"  {flag_name:38s}: {len(roots):3d} roots -> {len(desc):4d} GO terms (reachability audit only)", flush=True)
 
     rules_tsv = OUT_DIR / "v96_taxon_flag_rules_go_terms.tsv"
     with open(rules_tsv, "wt", newline="") as f:
@@ -142,7 +125,7 @@ def build_flag_go_sets() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
 
 
 def run_duckdb_audit() -> dict:
-    print("=== [2/3] Scanning all 477,050 genomes (genome_id + alt_id) x v9.5.1 GO predictions ===", flush=True)
+    print("=== [2/3] Scanning all 477,049 joinable genomes x all 4 v9.5.1 GO tables (incl. Tier-2 singletons) ===", flush=True)
     t0 = time.time()
     rules_tsv = OUT_DIR / "v96_taxon_flag_rules_go_terms.tsv"
     reach_tsv = TMP_DIR / "reach_only_go_terms.tsv"
@@ -152,7 +135,7 @@ def run_duckdb_audit() -> dict:
     fam_pq = OUT_DIR / "v96_pilot3_taxon_flag_families.parquet"
 
     join_audit_tsv = TMP_DIR / "genome_join_audit.tsv"
-    cohort_elig_tsv = TMP_DIR / "cohort_eligibility.tsv"
+    table_link_tsv = TMP_DIR / "pred_table_linkage_audit.tsv"
     rule_reach_tsv = TMP_DIR / "rule_v951_reach.tsv"
     excl_audit_tsv = TMP_DIR / "sealed_exclusion_audit.tsv"
 
@@ -173,40 +156,44 @@ SELECT flag_name, go_id FROM read_csv('{reach_tsv}', delim='\t', header=true);
 CREATE TEMP TABLE ia2_set AS
 SELECT DISTINCT go_id FROM read_parquet('{V951_GO_IA2}');
 
--- Public Pilot-2 target list (ONLY fam_id and part; zero labels): remove sealed + decoy from family flag table!
 CREATE TEMP TABLE p2_ban AS
 SELECT fam_id, part
 FROM read_csv('{P2_TARGETS}', delim='\t', header=true)
 WHERE part IN ('sealed', 'decoy');
 
+-- Tag each of the 4 frozen v9.5/v9.5.1 prediction tables explicitly so we can assert all 4 link to genes!
 CREATE TEMP TABLE v951_all_rule_hits AS
-SELECT fam_id, r.flag_name, g.go_id, g.prob, (i.go_id IS NOT NULL) AS in_ia2_ge50
+SELECT g.pred_table, g.fam_id, r.flag_name, g.go_id, g.prob, (i.go_id IS NOT NULL) AS in_ia2_ge50
 FROM (
-    SELECT fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{V95_CORE_GO}') WHERE prob_v95_p3 >= 0.50
+    SELECT 'V95_CORE_GO' AS pred_table, fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{V95_CORE_GO}') WHERE prob_v95_p3 >= 0.50
     UNION ALL
-    SELECT fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{V95_T1_GO}') WHERE prob_v95_p3 >= 0.50
+    SELECT 'V95_T1_GO' AS pred_table, fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{V95_T1_GO}') WHERE prob_v95_p3 >= 0.50
     UNION ALL
-    SELECT rep90_uid AS fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{V95_T2_GO}') WHERE prob_v95_p3 >= 0.50
+    SELECT 'V95_T2_GO' AS pred_table, rep90_uid AS fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{V95_T2_GO}') WHERE prob_v95_p3 >= 0.50
     UNION ALL
-    SELECT entry_id AS fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{V951_RK_GO}') WHERE prob_v95_p3 >= 0.50
+    SELECT 'V951_RK_GO' AS pred_table, entry_id AS fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{V951_RK_GO}') WHERE prob_v95_p3 >= 0.50
 ) g
 INNER JOIN all_rule_go r ON g.go_id = r.go_id
 LEFT JOIN ia2_set i ON g.go_id = i.go_id;
 
--- Audit total v9.5.1 reachability per rule (including CHECK_ONLY_METHANOGENESIS)
-COPY (
-    SELECT r.flag_name,
-           COUNT(DISTINCT h.fam_id) AS n_v951_fams_ge50,
-           COUNT(DISTINCT CASE WHEN h.prob >= 0.70 THEN h.fam_id END) AS n_v951_fams_ge70
-    FROM (SELECT DISTINCT flag_name FROM all_rule_go) r
-    LEFT JOIN v951_all_rule_hits h ON r.flag_name = h.flag_name
-    GROUP BY 1 ORDER BY 1
-) TO '{rule_reach_tsv}' (HEADER true, DELIMITER '\t');
+CREATE TEMP TABLE rule_reach AS
+SELECT r.flag_name,
+       COUNT(DISTINCT h.fam_id)::BIGINT AS n_v951_fams_ge50,
+       COUNT(DISTINCT CASE WHEN h.prob >= 0.70 THEN h.fam_id END)::BIGINT AS n_v951_fams_ge70,
+       COUNT(DISTINCT CASE WHEN h.prob >= 0.90 THEN h.fam_id END)::BIGINT AS n_v951_fams_ge90,
+       (COUNT(DISTINCT CASE WHEN h.prob >= 0.70 THEN h.fam_id END) > 0) AS ge70_testable,
+       (COUNT(DISTINCT CASE WHEN h.prob >= 0.90 THEN h.fam_id END) > 0) AS ge90_testable
+FROM (SELECT DISTINCT flag_name FROM all_rule_go) r
+LEFT JOIN v951_all_rule_hits h ON r.flag_name = h.flag_name
+GROUP BY 1;
+
+COPY (SELECT * FROM rule_reach ORDER BY 1) TO '{rule_reach_tsv}' (HEADER true, DELIMITER '\t');
 
 CREATE TEMP TABLE fam_flag_max AS
 SELECT
     fam_id,
     flag_name,
+    arg_max(pred_table, prob) AS pred_table,
     MAX(prob) AS max_p,
     arg_max(go_id, prob) AS top_go_id,
     BOOL_OR(in_ia2_ge50) AS has_ia2_ge50_term,
@@ -215,7 +202,6 @@ FROM v951_all_rule_hits
 WHERE flag_name NOT LIKE 'CHECK_ONLY_%'
 GROUP BY 1, 2;
 
--- Genome metadata split cleanly by source_cohort (no GTDB-as-MAG conflation!)
 CREATE TEMP TABLE gmeta AS
 SELECT
     genome_id,
@@ -256,20 +242,28 @@ SELECT
     COALESCE(n_genes, 0)::BIGINT AS meta_n_genes
 FROM read_parquet('{V951_GENOMES}');
 
--- Map BOTH genome_id and alt_id -> canonical genome_id (fixes 92,063 SPIRE spire_mag_... genomes!)
+-- Unambiguous alt_id map (excludes the 5,533 shared species-name alt_ids so zero double-counting is possible)
+CREATE TEMP TABLE unique_alts AS
+SELECT alt_id, MIN(genome_id) AS canon_gid
+FROM gmeta
+WHERE alt_id != '' AND alt_id != genome_id
+  AND alt_id NOT IN (SELECT genome_id FROM gmeta)
+GROUP BY 1
+HAVING COUNT(*) = 1;
+
 CREATE TEMP TABLE gkey_map AS
 SELECT genome_id AS match_id, genome_id AS canon_gid FROM gmeta
 UNION
-SELECT alt_id AS match_id, genome_id AS canon_gid FROM gmeta WHERE alt_id != '' AND alt_id != genome_id;
+SELECT alt_id AS match_id, canon_gid FROM unique_alts;
 
 CREATE TEMP TABLE replaced_eqc AS
 SELECT DISTINCT replaces_eqc_id AS genome_id
 FROM read_parquet('{V951_GENOMES}')
 WHERE replaces_eqc_id IS NOT NULL AND replaces_eqc_id != '';
 
--- Full unified gene stream across all 477,050 catalog genomes (resolved to canonical genome_id)
+-- CHANGE 1: Resolve empty fam_id on Tier-2 single-sequence genes via COALESCE(NULLIF(fam_id, ''), gene_uid)!
 CREATE TEMP TABLE all_genes_canon AS
-SELECT k.canon_gid AS genome_id, g.fam_id
+SELECT k.canon_gid AS genome_id, COALESCE(NULLIF(g.fam_id, ''), g.gene_uid) AS fam_id
 FROM read_parquet('{ALL_V8_GENES}/*.parquet') g
 INNER JOIN gkey_map k ON g.genome_id = k.match_id
 WHERE g.genome_id NOT IN (SELECT genome_id FROM replaced_eqc)
@@ -278,20 +272,18 @@ SELECT r.genome_id, r.entry_id AS fam_id
 FROM read_parquet('{V951_RAKPR_GENES}') r
 WHERE NOT r.is_antifam;
 
--- HARD AUDIT: verify EVERY genome with meta_n_genes > 0 has >=1 matched gene!
 CREATE TEMP TABLE per_genome_gene_counts AS
 SELECT genome_id, COUNT(*) AS matched_genes
 FROM all_genes_canon
 GROUP BY 1;
 
+-- CHANGE 2: Report unjoinable genomes honestly (never "gene-less"!)
 COPY (
     SELECT
         m.source_cohort,
         COUNT(*) AS n_meta_genomes,
-        SUM(CASE WHEN m.meta_n_genes > 0 THEN 1 ELSE 0 END) AS n_meta_with_genes,
-        SUM(CASE WHEN pg.matched_genes > 0 THEN 1 ELSE 0 END) AS n_matched_genomes,
-        SUM(CASE WHEN m.meta_n_genes > 0 AND COALESCE(pg.matched_genes, 0) = 0 THEN 1 ELSE 0 END) AS n_missing_with_genes,
-        SUM(CASE WHEN m.meta_n_genes = 0 THEN 1 ELSE 0 END) AS n_meta_zero_genes,
+        SUM(CASE WHEN pg.matched_genes > 0 THEN 1 ELSE 0 END) AS n_joined_genomes,
+        SUM(CASE WHEN COALESCE(pg.matched_genes, 0) = 0 THEN 1 ELSE 0 END) AS n_unjoinable_genomes,
         SUM(CASE WHEN m.phylum_norm != '' THEN 1 ELSE 0 END) AS n_with_phylum,
         SUM(CASE WHEN m.domain = 'd__Archaea' THEN 1 ELSE 0 END) AS n_archaea
     FROM gmeta m
@@ -299,46 +291,61 @@ COPY (
     GROUP BY 1 ORDER BY 1
 ) TO '{join_audit_tsv}' (HEADER true, DELIMITER '\t');
 
--- Compute exact eligible genome denominators per (flag_name, source_cohort) across matched gene-bearing genomes!
 CREATE TEMP TABLE gmeta_active AS
 SELECT m.*
 FROM gmeta m
 INNER JOIN per_genome_gene_counts pg ON m.genome_id = pg.genome_id;
 
+-- CHANGE 3: Split eligible-genome denominators strictly by (flag_name, source_cohort, in_exception_clade_list)!
 CREATE TEMP TABLE rule_cohort_elig AS
-SELECT 'TAXON_FLAG_OFFICIAL_CYANOBACT_ONLY' AS flag_name, source_cohort,
-       COUNT(*) AS n_total_genomes,
-       SUM(CASE WHEN domain = 'd__Archaea' OR (phylum_norm != '' AND phylum_norm != 'p__Cyanobacteriota') THEN 1 ELSE 0 END) AS n_eligible_genomes
-FROM gmeta_active GROUP BY 1, 2
-UNION ALL
-SELECT 'TAXON_FLAG_OFFICIAL_BACT_PLANTS_ONLY' AS flag_name, source_cohort,
-       COUNT(*) AS n_total_genomes,
-       SUM(CASE WHEN domain = 'd__Archaea' THEN 1 ELSE 0 END) AS n_eligible_genomes
-FROM gmeta_active GROUP BY 1, 2
-UNION ALL
-SELECT 'TAXON_FLAG_MONODERM_OM_LPS' AS flag_name, source_cohort,
-       COUNT(*) AS n_total_genomes,
-       SUM(CASE WHEN domain = 'd__Archaea' OR phylum_norm IN ('p__Bacillota_ALL', 'p__Actinomycetota', 'p__Mycoplasmatota') THEN 1 ELSE 0 END) AS n_eligible_genomes
-FROM gmeta_active GROUP BY 1, 2
-UNION ALL
-SELECT 'TAXON_FLAG_OXYGENIC_PHOTO' AS flag_name, source_cohort,
-       COUNT(*) AS n_total_genomes,
-       SUM(CASE WHEN domain = 'd__Archaea' OR (phylum_norm != '' AND phylum_norm != 'p__Cyanobacteriota') THEN 1 ELSE 0 END) AS n_eligible_genomes
-FROM gmeta_active GROUP BY 1, 2
-UNION ALL
-SELECT 'TAXON_FLAG_SPORULATION' AS flag_name, source_cohort,
-       COUNT(*) AS n_total_genomes,
-       SUM(CASE WHEN domain = 'd__Archaea' OR (phylum_norm != '' AND phylum_norm != 'p__Bacillota_ALL') THEN 1 ELSE 0 END) AS n_eligible_genomes
-FROM gmeta_active GROUP BY 1, 2
-UNION ALL
-SELECT 'TAXON_FLAG_PEPTIDOGLYCAN_WALLESS' AS flag_name, source_cohort,
-       COUNT(*) AS n_total_genomes,
-       SUM(CASE WHEN domain = 'd__Archaea' OR phylum_norm = 'p__Mycoplasmatota' OR order_gtdb IN ('o__Mycoplasmatales', 'o__Acholeplasmatales') THEN 1 ELSE 0 END) AS n_eligible_genomes
-FROM gmeta_active GROUP BY 1, 2;
+WITH per_rule_genome AS (
+    SELECT 'TAXON_FLAG_OFFICIAL_CYANOBACT_ONLY' AS flag_name, source_cohort, FALSE AS in_exception_clade_list, genome_id
+    FROM gmeta_active
+    WHERE domain = 'd__Archaea' OR (phylum_norm != '' AND phylum_norm != 'p__Cyanobacteriota')
+    UNION ALL
+    SELECT 'TAXON_FLAG_OFFICIAL_BACT_PLANTS_ONLY' AS flag_name, source_cohort, FALSE AS in_exception_clade_list, genome_id
+    FROM gmeta_active
+    WHERE domain = 'd__Archaea'
+    UNION ALL
+    SELECT 'TAXON_FLAG_MONODERM_OM_LPS' AS flag_name, source_cohort,
+           (class_gtdb IN ('c__Negativicutes', 'c__Limnochordia', 'c__Halanaerobiia')
+            OR order_gtdb IN ('o__Halanaerobiales', 'o__Mycobacteriales')) AS in_exception_clade_list,
+           genome_id
+    FROM gmeta_active
+    WHERE domain = 'd__Archaea' OR phylum_norm IN ('p__Bacillota_ALL', 'p__Actinomycetota', 'p__Mycoplasmatota')
+    UNION ALL
+    SELECT 'TAXON_FLAG_OXYGENIC_PHOTO' AS flag_name, source_cohort,
+           (phylum_norm IN ('p__Chloroflexota', 'p__Bacteroidota', 'p__Pseudomonadota', 'p__Acidobacteriota', 'p__Gemmatimonadota')
+            OR order_gtdb = 'o__Heliobacteriales') AS in_exception_clade_list,
+           genome_id
+    FROM gmeta_active
+    WHERE domain = 'd__Archaea' OR (phylum_norm != '' AND phylum_norm != 'p__Cyanobacteriota')
+    UNION ALL
+    SELECT 'TAXON_FLAG_SPORULATION' AS flag_name, source_cohort,
+           (phylum_norm IN ('p__Actinomycetota', 'p__Myxococcota', 'p__Myxococcota_A', 'p__Cyanobacteriota')) AS in_exception_clade_list,
+           genome_id
+    FROM gmeta_active
+    WHERE domain = 'd__Archaea' OR (phylum_norm != '' AND phylum_norm != 'p__Bacillota_ALL')
+    UNION ALL
+    SELECT 'TAXON_FLAG_PEPTIDOGLYCAN_WALLESS' AS flag_name, source_cohort,
+           (order_gtdb IN ('o__Methanobacteriales', 'o__Methanopyrales')) AS in_exception_clade_list,
+           genome_id
+    FROM gmeta_active
+    WHERE domain = 'd__Archaea' OR phylum_norm = 'p__Mycoplasmatota' OR order_gtdb IN ('o__Mycoplasmatales', 'o__Acholeplasmatales')
+),
+cohort_totals AS (
+    SELECT source_cohort, COUNT(*)::BIGINT AS n_total_genomes FROM gmeta_active GROUP BY 1
+)
+SELECT
+    p.flag_name,
+    p.source_cohort,
+    p.in_exception_clade_list,
+    ct.n_total_genomes,
+    COUNT(*)::BIGINT AS n_eligible_genomes_in_stratum
+FROM per_rule_genome p
+INNER JOIN cohort_totals ct USING (source_cohort)
+GROUP BY 1, 2, 3, 4;
 
-COPY (SELECT * FROM rule_cohort_elig ORDER BY 1, 2) TO '{cohort_elig_tsv}' (HEADER true, DELIMITER '\t');
-
--- Restrict to families carrying any rule GO term >= 0.50 (both total family size AND flagged subset!)
 CREATE TEMP TABLE rule_fam_set AS
 SELECT DISTINCT fam_id FROM fam_flag_max;
 
@@ -348,7 +355,18 @@ FROM all_genes_canon
 WHERE fam_id IN (SELECT fam_id FROM rule_fam_set)
 GROUP BY 1, 2;
 
--- Total family size across ALL 477,049 gene-bearing genomes (for Change 9!)
+-- CHANGE 1 AUDIT: Verify every one of the 4 prediction tables links to >0 genes!
+COPY (
+    SELECT
+        t.pred_table,
+        COUNT(DISTINCT t.fam_id)::BIGINT AS n_rule_entries_in_pred_table,
+        COUNT(DISTINCT gf.fam_id)::BIGINT AS n_rule_entries_linked_to_genes,
+        COALESCE(SUM(gf.n_genes), 0)::BIGINT AS n_linked_genes
+    FROM (SELECT DISTINCT pred_table, fam_id FROM fam_flag_max) t
+    LEFT JOIN genome_fam_counts gf ON t.fam_id = gf.fam_id
+    GROUP BY 1 ORDER BY 1
+) TO '{table_link_tsv}' (HEADER true, DELIMITER '\t');
+
 CREATE TEMP TABLE fam_total_sizes AS
 SELECT
     gf.fam_id,
@@ -357,13 +375,13 @@ SELECT
 FROM genome_fam_counts gf
 GROUP BY 1;
 
--- Evaluate all 6 active rules + neutral exception-clade list (with Myxococcota_A + class Halanaerobiia!)
 CREATE TEMP TABLE flagged_instances AS
 SELECT
     gf.genome_id,
     gf.fam_id,
     gf.n_genes,
     ff.flag_name,
+    ff.pred_table,
     ff.top_go_id,
     ff.max_p,
     ff.has_ia2_ge50_term,
@@ -413,7 +431,6 @@ WHERE
              OR gm.phylum_norm = 'p__Mycoplasmatota'
              OR gm.order_gtdb IN ('o__Mycoplasmatales', 'o__Acholeplasmatales')));
 
--- Audit counts of Pilot-2 sealed & decoy families excluded from published family flag table (NO IDs/labels printed!)
 COPY (
     SELECT
         COALESCE(b.part, 'published') AS p2_status,
@@ -425,31 +442,37 @@ COPY (
     GROUP BY 1 ORDER BY 1
 ) TO '{excl_audit_tsv}' (HEADER true, DELIMITER '\t');
 
--- 1. Primary stratified summary table (by flag_name, source_cohort, in_exception_clade_list) with eligible denominators & rates!
+-- 1. Primary stratified summary table with split exception-stratum denominators & ge70_testable / ge90_testable!
 COPY (
     SELECT
         f.flag_name,
         f.source_cohort,
         f.in_exception_clade_list,
         e.n_total_genomes,
-        e.n_eligible_genomes,
+        e.n_eligible_genomes_in_stratum,
         SUM(f.n_genes)::BIGINT AS n_flagged_genes_ge50,
         COUNT(DISTINCT f.genome_id)::BIGINT AS n_flagged_genomes_ge50,
-        ROUND(1000.0 * COUNT(DISTINCT f.genome_id)::DOUBLE / NULLIF(e.n_eligible_genomes, 0), 3) AS flagged_genomes_per_1k_eligible_ge50,
+        ROUND(1000.0 * COUNT(DISTINCT f.genome_id)::DOUBLE / NULLIF(e.n_eligible_genomes_in_stratum, 0), 3) AS flagged_genomes_per_1k_eligible_ge50,
         COUNT(DISTINCT f.fam_id)::BIGINT AS n_flagged_fams_ge50,
         SUM(CASE WHEN f.has_ia2_ge50_term THEN f.n_genes ELSE 0 END)::BIGINT AS n_flagged_genes_ia2_ge50,
+        rr.ge70_testable,
         SUM(CASE WHEN f.max_p >= 0.70 THEN f.n_genes ELSE 0 END)::BIGINT AS n_flagged_genes_ge70,
         COUNT(DISTINCT CASE WHEN f.max_p >= 0.70 THEN f.genome_id END)::BIGINT AS n_flagged_genomes_ge70,
-        ROUND(1000.0 * COUNT(DISTINCT CASE WHEN f.max_p >= 0.70 THEN f.genome_id END)::DOUBLE / NULLIF(e.n_eligible_genomes, 0), 3) AS flagged_genomes_per_1k_eligible_ge70,
+        CASE WHEN rr.ge70_testable THEN ROUND(1000.0 * COUNT(DISTINCT CASE WHEN f.max_p >= 0.70 THEN f.genome_id END)::DOUBLE / NULLIF(e.n_eligible_genomes_in_stratum, 0), 3) ELSE NULL END AS flagged_genomes_per_1k_eligible_ge70,
+        rr.ge90_testable,
         SUM(CASE WHEN f.max_p >= 0.90 THEN f.n_genes ELSE 0 END)::BIGINT AS n_flagged_genes_ge90,
         COUNT(DISTINCT CASE WHEN f.max_p >= 0.90 THEN f.genome_id END)::BIGINT AS n_flagged_genomes_ge90
     FROM flagged_instances f
-    INNER JOIN rule_cohort_elig e ON f.flag_name = e.flag_name AND f.source_cohort = e.source_cohort
-    GROUP BY 1, 2, 3, 4, 5
+    INNER JOIN rule_cohort_elig e
+      ON f.flag_name = e.flag_name
+     AND f.source_cohort = e.source_cohort
+     AND f.in_exception_clade_list = e.in_exception_clade_list
+    INNER JOIN rule_reach rr ON f.flag_name = rr.flag_name
+    GROUP BY 1, 2, 3, 4, 5, rr.ge70_testable, rr.ge90_testable
     ORDER BY 1, 2, 3
 ) TO '{sum_tsv}' (HEADER true, DELIMITER '\t');
 
--- 2. Factual contamination-bin breakdown (Change 6: no untested chimerism claims)
+-- 2. Factual contamination-bin breakdown
 COPY (
     SELECT
         flag_name,
@@ -483,10 +506,7 @@ COPY (
     ORDER BY f.flag_name, n_flagged_genes_ge50 DESC
 ) TO '{top_tsv}' (HEADER true, DELIMITER '\t');
 
--- 4. Per-family non-destructive diagnostic flags parquet:
---    - Removes ALL Pilot-2 sealed & decoy families (Change 8 / ROBERT_DECISION.md)
---    - Adds family total size & frac_genes_flagged (Change 9)
---    - Includes all README_PROTOCOL.md required columns (fam_id, assertion_type, statement, score, evidence_source, n_lineages)
+-- 4. Per-family/entry diagnostic flags parquet (incl. Tier-2 singletons; excl. Pilot-2 sealed & decoy)
 COPY (
     SELECT
         f.fam_id,
@@ -496,6 +516,7 @@ COPY (
         'TAXON_2.0_READONLY_AUDIT_V951' AS evidence_source,
         COUNT(DISTINCT f.lineage_key)::BIGINT AS n_lineages,
         f.flag_name,
+        arg_max(f.pred_table, f.max_p) AS pred_table,
         arg_max(f.top_go_id, f.max_p) AS top_go_id,
         MAX(f.max_p)::DOUBLE AS max_p,
         SUM(f.n_genes)::BIGINT AS n_flagged_genes,
@@ -512,18 +533,25 @@ COPY (
     ORDER BY f.flag_name, n_flagged_genes DESC, f.fam_id
 ) TO '{fam_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
 """
-    sql_path = TMP_DIR / "pilot3_taxon_audit_r2.sql"
+    sql_path = TMP_DIR / "pilot3_taxon_audit_r2final.sql"
     sql_path.write_text(sql)
     with open(sql_path, "rb") as fin:
         subprocess.run([DUCKDB, ":memory:"], stdin=fin, check=True)
-    print(f"  [duckdb] Completed Pilot 3 r2 audit in {time.time()-t0:.1f}s", flush=True)
+    print(f"  [duckdb] Completed Pilot 3 r2-final audit in {time.time()-t0:.1f}s", flush=True)
 
-    # Hard verification assertions (Change 1 + Change 8 + Change 9)
+    # HARD ASSERTIONS:
+    # 1. All 4 prediction tables must link to >0 genes!
+    link_rows = list(csv.DictReader(open(table_link_tsv), delimiter="\t"))
+    found_tables = {r["pred_table"]: int(r["n_linked_genes"]) for r in link_rows}
+    for req_t in ("V95_CORE_GO", "V95_T1_GO", "V95_T2_GO", "V951_RK_GO"):
+        assert found_tables.get(req_t, 0) > 0, f"FAIL: prediction table {req_t} linked to 0 genes! {found_tables}"
+
+    # 2. Only the 1 known malformed SPIRE genome (spire_v1_095_000684198) is unjoinable
     join_rows = list(csv.DictReader(open(join_audit_tsv), delimiter="\t"))
-    tot_missing = sum(int(r["n_missing_with_genes"]) for r in join_rows)
-    assert tot_missing == 0, f"FAIL: {tot_missing} gene-bearing catalog genomes failed to join!"
+    tot_unjoin = sum(int(r["n_unjoinable_genomes"]) for r in join_rows)
+    assert tot_unjoin <= 1, f"FAIL: expected <=1 unjoinable genome, got {tot_unjoin}: {join_rows}"
 
-    # Verify ZERO sealed/decoy families leaked into fam_pq and compute median frac_genes_flagged
+    # 3. Verify ZERO Pilot-2 sealed/decoy families leaked into fam_pq
     ver_tsv = TMP_DIR / "verify_fam_pq.tsv"
     sql_ver = f"""
 COPY (
@@ -542,6 +570,8 @@ COPY (
 
     return {
         "genome_join_audit": join_rows,
+        "unjoinable_genome_note": "1 SPIRE metadata row (spire_v1_095_000684198, alt_id='spire_mag_03023137specI_v4_00000') cannot be joined because its 5,875 genes appear in all_v8_genes under two broken halves ('spire_mag_03023137' and 'specI_v4_00000'); it is NOT gene-less.",
+        "pred_table_linkage_audit": link_rows,
         "rule_v951_reachability": list(csv.DictReader(open(rule_reach_tsv), delimiter="\t")),
         "p2_sealed_decoy_exclusion": list(csv.DictReader(open(excl_audit_tsv), delimiter="\t")),
         "family_table_verification": ver_row,
@@ -566,7 +596,7 @@ def main() -> None:
         OUT_DIR / "v96_pilot3_taxon_flag_families.parquet",
     ]
     audit = {
-        "stage": "A3_pilot3_taxon_flags_r2",
+        "stage": "A3_pilot3_taxon_flags_r2_final",
         "mode": "READ_ONLY_NON_DESTRUCTIVE_DIAGNOSTIC_FLAGS",
         "never_used_as_input_to_pilot1_or_pilot2": True,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
