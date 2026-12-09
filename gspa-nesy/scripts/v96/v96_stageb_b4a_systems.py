@@ -37,7 +37,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 ROOT = Path("/scratch/project/k10018/gspa-v3")
-OUT_DIR = ROOT / "gspa-v9.6/work/stage_b_b4a_systems_v2"
+OUT_DIR = ROOT / "gspa-v9.6/work/stage_b_b4a_systems_v3"
 DUCKDB = "/project/k10018/sw/bin/duckdb"
 
 TARGETS_SYS = ROOT / "gspa-v9.6/eval/stage_b/targets_systems.tsv"
@@ -169,7 +169,23 @@ def extract_duckdb_inputs(tmp_dir: Path, ddb_tmp: Path) -> dict[str, Path]:
     v72_cols = pq.read_schema(V72_SPEC).names if V72_SPEC.exists() else []
     print("  V72_SPEC schema:", v72_cols, flush=True)
     if "fam_id" in v72_cols:
-        if "expert_title" in v72_cols:
+        if "db_name" in v72_cols and "detail" in v72_cols and "system_or_target" in v72_cols:
+            v72_union_sql = f"""
+UNION ALL
+SELECT
+    COALESCE(br.v951_fam_id, s.fam_id) AS fam_id,
+    'V72_EXP' AS src_tbl,
+    0::INT AS has_df, '' AS df_name,
+    0::INT AS has_padloc, '' AS padloc_name,
+    0::INT AS has_amr, '' AS amr_type, 0::INT AS amr_strict_ok,
+    1::INT AS has_expert,
+    COALESCE(NULLIF(CAST(s.detail AS VARCHAR), ''), CAST(s.system_or_target AS VARCHAR), '') AS expert_title
+FROM read_parquet('{V72_SPEC}') s
+LEFT JOIN read_parquet('{BRIDGE_PQ}') br ON s.fam_id = br.atlas_fam_id
+WHERE LOWER(COALESCE(CAST(s.db_name AS VARCHAR), '')) LIKE '%expert%'
+  AND COALESCE(NULLIF(CAST(s.detail AS VARCHAR), ''), CAST(s.system_or_target AS VARCHAR), '') != ''
+"""
+        elif "expert_title" in v72_cols:
             v72_union_sql = f"""
 UNION ALL
 SELECT
