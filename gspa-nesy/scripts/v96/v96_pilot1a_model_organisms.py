@@ -59,6 +59,11 @@ V95_T1_GO = ROOT / "gspa-v9.5/release/v95_tier1_38p35m_family_go_ge20.parquet"
 V95_T2_GO = ROOT / "gspa-v9.5/release/v95_tier2_85p14m_singletons_go_ge20.parquet"
 V951_RK_GO = ROOT / "gspa-v9.5.1/release/v951_eq_rakpr_72k_new_entries_go_ge20.parquet"
 
+V81_CANON_DEF = ROOT / "gspa-v8.1/release/v81_canon_amr_def_master.parquet"
+V81_P_HMM = ROOT / "gspa-v8.1/release/v81_p_novel_profile_hmm_master.parquet"
+V94_T2_HMM = ROOT / "gspa-v9.4/release/v94_t2_hmm_master.parquet"
+V951_RK_HMM = ROOT / "gspa-v9.5.1/release/v951_eq_rakpr_72k_hmm_master.parquet"
+
 DUCKDB = "/project/k10018/sw/bin/duckdb"
 WITH_SQSH = "/project/k10018/sw/sqsh/with-sqsh"
 CMSCAN = "/project/k10018/sw/envs/rakpr-current/annotation/bin/cmscan"
@@ -403,7 +408,7 @@ COPY (
             md5_to_fam.update(hits_p)
             print(f"  MMseqs2 Pass C (P-band, >=35% id, >=80% cov) added {len(hits_p):,} -> {len(md5_to_fam):,}/{len(uniq_seqs):,}", flush=True)
 
-    # 3. Fetch exact catalog TMbed tm_h for matched fam_ids (Core + Tier 1 + Tier 2 + RAK-PR)
+    # 3. Fetch exact catalog TMbed tm_h & AntiFam flags for matched fam_ids (Core + Tier 1 + Tier 2 + RAK-PR)
     matched_fams_tsv = TMP_DIR / "matched_fams.tsv"
     with open(matched_fams_tsv, "wt") as f:
         for fid in sorted(set(md5_to_fam.values())):
@@ -413,6 +418,7 @@ COPY (
     fam_to_tm: dict[str, int] = {}
     core_idx_tsv = TMP_DIR / "core_idx.tsv"
     t1_tm_tsv = TMP_DIR / "t1_tm.tsv"
+    af_tsv = TMP_DIR / "matched_antifam.tsv"
     sql_tm = f"""
 SET threads = 128;
 CREATE TEMP TABLE mf AS SELECT fam_id FROM read_csv('{matched_fams_tsv}', header=false, columns={{'fam_id':'VARCHAR'}});
@@ -428,8 +434,20 @@ COPY (
     UNION ALL
     SELECT rk.entry_id AS fam_id, rk.tm_h FROM read_parquet('{V951_RK_FLAGS}') rk INNER JOIN mf ON rk.entry_id = mf.fam_id WHERE rk.tm_has
 ) TO '{t1_tm_tsv}' (HEADER false, DELIMITER '\t');
+COPY (
+    SELECT DISTINCT fam_id FROM (
+        SELECT c.fam_id FROM read_parquet('{V81_CANON_DEF}') c INNER JOIN mf ON c.fam_id = mf.fam_id WHERE c.has_antifam = 1
+        UNION ALL
+        SELECT p.fam_id FROM read_parquet('{V81_P_HMM}') p INNER JOIN mf ON p.fam_id = mf.fam_id WHERE p.has_antifam = 1
+        UNION ALL
+        SELECT t.rep90_uid AS fam_id FROM read_parquet('{V94_T2_HMM}') t INNER JOIN mf ON t.rep90_uid = mf.fam_id WHERE t.db = 'AntiFam'
+        UNION ALL
+        SELECT r.entry_id AS fam_id FROM read_parquet('{V951_RK_HMM}') r INNER JOIN mf ON r.entry_id = mf.fam_id WHERE r.db = 'AntiFam'
+    )
+) TO '{af_tsv}' (HEADER false, DELIMITER '\t');
 """
     subprocess.run([DUCKDB, ":memory:"], input=sql_tm.encode(), check=True)
+    antifam_set = {ln.strip() for ln in open(af_tsv) if ln.strip()}
     tm_npz = np.load(TMBED_CORE_NPZ)
     tm_has_arr = tm_npz["tm_has"]
     tm_h_arr = tm_npz["tm_h"]
@@ -454,8 +472,8 @@ COPY (
         else:
             md5_to_tm[md5] = (kd_tm_helices(seq), "KD_HYDROPATHY")
 
-    print(f"  TM helices resolved: {n_cat_tm:,}/{len(uniq_seqs):,} exact CATALOG_TMBED, {len(uniq_seqs)-n_cat_tm:,} KD_HYDROPATHY ({time.time()-t0:.1f}s)", flush=True)
-    return md5_to_fam, md5_to_tm
+    print(f"  TM helices resolved: {n_cat_tm:,}/{len(uniq_seqs):,} exact CATALOG_TMBED, {len(uniq_seqs)-n_cat_tm:,} KD_HYDROPATHY; AntiFam matched={len(antifam_set):,} ({time.time()-t0:.1f}s)", flush=True)
+    return md5_to_fam, md5_to_tm, antifam_set
 
 
 def _cmscan_chunk(args: tuple[int, str, str]) -> list[tuple]:
@@ -541,9 +559,9 @@ def main() -> None:
             c, a = line.rstrip("\n").split("\t")[:2]
             dag_anc[c].append(a)
 
-    # 1. Call genes & map to v9.5.1 fam_id + TMbed
+    # 1. Call genes & map to v9.5.1 fam_id + TMbed + AntiFam
     all_genes, asm_contigs = call_genes_all_model_organisms()
-    md5_to_fam, md5_to_tm = map_proteins_to_v951_and_tm(all_genes)
+    md5_to_fam, md5_to_tm, antifam_set = map_proteins_to_v951_and_tm(all_genes)
     for g in all_genes:
         g["fam_id"] = md5_to_fam.get(g["aa_md5"])
         tm_h, tm_src = md5_to_tm[g["aa_md5"]]
@@ -756,6 +774,8 @@ COPY (
                     targets.append((gf, 20, dist_f))
 
             for g, rank, dist_nt in targets:
+                if g["fam_id"] is not None and g["fam_id"] in antifam_set:
+                    continue
                 is_tm = g["n_tm"] >= 4
                 direct_gos = pinfo["tm_gos"] if is_tm else pinfo["sol_gos"]
                 sc = score_hit(pinfo, bits, rank, is_tm)
@@ -805,6 +825,8 @@ COPY (
     rows_far = emit_rows_for_arm(hits_real, "far_gene", "far_gene")
 
     all_p1_rows = rows_real + rows_shuf + rows_rev + rows_up + rows_far
+    leaked_af = sum(1 for r in all_p1_rows if r["fam_id"] is not None and r["fam_id"] in antifam_set)
+    assert leaked_af == 0, f"AntiFam leak in pilot1_gene_level: {leaked_af}"
     gene_lvl_pq = OUT_DIR / "pilot1_gene_level.parquet"
     pq.write_table(pa.Table.from_pylist(all_p1_rows), gene_lvl_pq, compression="zstd")
 
@@ -833,6 +855,8 @@ COPY (
         "total_window_mbp": round(total_win_bp / 1e6, 3),
         "n_all_model_genes": len(all_genes),
         "n_model_genes_with_v951_fam": sum(1 for g in all_genes if g["fam_id"] is not None),
+        "antifam_matched_in_model_genes": len(antifam_set),
+        "antifam_leaked_in_gene_level": leaked_af,
         "arms": {
             "real": arm_stats(rows_real),
             "shuffled_genome": arm_stats(rows_shuf),
