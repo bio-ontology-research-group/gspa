@@ -41,6 +41,8 @@ ORIX_DIR = Path("/project/k10018/empty-quarter/data/orix-structures-20261118")
 EQ_ANNOT_TAR = ORIX_DIR / "eq-gpu-annot-20261030.tar"
 NOVELFOLD_FILES_TSV = ORIX_DIR / "folding-esmfold.files.tsv"
 XWALK_PQ = ROOT / "gspa-v9.6/work/a01_crosswalk/v96_family_crosswalk.parquet"
+EQ_GENES_S0 = ROOT / "gspa-v8.0/work/all_v8_genes/eq_s0.parquet"
+EQ_GENES_CULT = ROOT / "gspa-v8.0/work/all_v8_genes/eq_cultures.parquet"
 
 
 def sha256_file(path: Path) -> str:
@@ -155,57 +157,119 @@ def main() -> None:
                         n_nf += 1
     print(f"  Added {n_nf:,} folding-esmfold novelfold entries with known MD5", flush=True)
 
-    # Write unique MD5s and join to v96_family_crosswalk.parquet (pure sequence MD5 -> v9.5.1 fam_id!)
-    print("=== [2/3] Joining pure sequence MD5 -> v9.5.1 fam_id via DuckDB ===", flush=True)
+    # Write unique MD5s & gene coordinates -> join to v96_family_crosswalk + eq_s0/eq_cultures (ZERO labels!)
+    print("=== [2/3] Joining MD5 & exact EQ gene coordinates -> v9.5.1 fam_id via DuckDB ===", flush=True)
     md5_tsv = TMP_DIR / "b3_md5s.tsv"
     uniq_md5s = {id_to_md5_len[r["protein_id"]][0] for r in pdb_rows if r["protein_id"] in id_to_md5_len}
     with open(md5_tsv, "wt") as f:
         for m in sorted(uniq_md5s):
             f.write(m + "\n")
 
-    map_tsv = TMP_DIR / "b3_md5_to_fam.tsv"
+    coord_tsv = TMP_DIR / "b3_coords.tsv"
+    seen_pid = set()
+    with open(coord_tsv, "wt") as f:
+        for r in pdb_rows:
+            pid = r["protein_id"]
+            if pid in seen_pid:
+                continue
+            seen_pid.add(pid)
+            rhs = pid.split("::", 1)[-1]
+            if "_" in rhs:
+                cid, pos_s = rhs.rsplit("_", 1)
+                if pos_s.isdigit():
+                    f.write(f"{pid}\t{cid}\t{int(pos_s)}\t{r['aa_len']}\n")
+
+    map_md5_tsv = TMP_DIR / "b3_md5_to_fam.tsv"
+    map_coord_tsv = TMP_DIR / "b3_coord_to_fam.tsv"
     sql = f"""
 SET threads = 128;
 SET memory_limit = '310GB';
 SET temp_directory = '{DDB_TMP}';
+
+CREATE TEMP TABLE xw AS
+SELECT fam_id, v95_tier, id_prefix, COALESCE(n_genomes_v95, 1)::BIGINT AS n_lineages, aa_md5
+FROM read_parquet('{XWALK_PQ}');
+
 COPY (
     SELECT m.aa_md5, MIN(x.fam_id) AS fam_id, MIN(x.v95_tier) AS v95_tier, MIN(x.id_prefix) AS id_prefix,
-           MAX(COALESCE(x.n_genomes_v95, 1))::BIGINT AS n_lineages
+           MAX(x.n_lineages)::BIGINT AS n_lineages
     FROM read_csv('{md5_tsv}', header=false, columns={{'aa_md5':'VARCHAR'}}) m
-    INNER JOIN read_parquet('{XWALK_PQ}') x ON m.aa_md5 = x.aa_md5
+    INNER JOIN xw x ON m.aa_md5 = x.aa_md5
     GROUP BY 1
-) TO '{map_tsv}' (HEADER false, DELIMITER '\t');
+) TO '{map_md5_tsv}' (HEADER false, DELIMITER '\t');
+
+CREATE TEMP TABLE eq_genes AS
+SELECT contig_id, pos_in_contig, aa_len, COALESCE(NULLIF(fam_id, ''), gene_uid) AS fam_id, match_fident
+FROM read_parquet(['{EQ_GENES_S0}', '{EQ_GENES_CULT}'])
+WHERE COALESCE(NULLIF(fam_id, ''), gene_uid) != '';
+
+COPY (
+    SELECT c.protein_id,
+           ANY_VALUE(g.fam_id) AS fam_id,
+           ANY_VALUE(COALESCE(x.v95_tier, 'UNKNOWN')) AS v95_tier,
+           ANY_VALUE(COALESCE(x.id_prefix, '')) AS id_prefix,
+           MAX(COALESCE(x.n_lineages, 1))::BIGINT AS n_lineages,
+           MAX(COALESCE(g.match_fident, 0.0))::DOUBLE AS match_fident
+    FROM read_csv('{coord_tsv}', delim='\t', header=false,
+                  columns={{'protein_id':'VARCHAR','contig_id':'VARCHAR','pos_in_contig':'INTEGER','aa_len':'INTEGER'}}) c
+    INNER JOIN eq_genes g
+      ON c.contig_id = g.contig_id
+     AND c.pos_in_contig = g.pos_in_contig
+     AND ABS(c.aa_len - g.aa_len) <= 1
+    LEFT JOIN xw x ON g.fam_id = x.fam_id
+    GROUP BY 1
+) TO '{map_coord_tsv}' (HEADER false, DELIMITER '\t');
 """
     subprocess.run([DUCKDB, ":memory:"], input=sql.encode(), check=True)
 
     md5_to_fam: dict[str, tuple[str, str, str, int]] = {}
-    with open(map_tsv) as f:
+    with open(map_md5_tsv) as f:
         for ln in f:
             m, fid, tier, pfx, nlin = ln.rstrip("\n").split("\t")
             md5_to_fam[m] = (fid, tier, pfx, int(nlin))
-    print(f"  MD5 matches in v96_family_crosswalk: {len(md5_to_fam):,}/{len(uniq_md5s):,}", flush=True)
 
-    # Deduplicate to one best PDB per (fam_id, cohort_tag) and also prefer eq-gpu-annot (has pLDDT) over novelfold
+    coord_to_fam: dict[str, tuple[str, str, str, int, float]] = {}
+    with open(map_coord_tsv) as f:
+        for ln in f:
+            pid, fid, tier, pfx, nlin, mf = ln.rstrip("\n").split("\t")
+            coord_to_fam[pid] = (fid, tier, pfx, int(nlin), float(mf))
+
+    print(
+        f"  MD5 matches: {len(md5_to_fam):,}/{len(uniq_md5s):,}; "
+        f"EQ gene-coord matches: {len(coord_to_fam):,}/{len(seen_pid):,}",
+        flush=True,
+    )
+
+    # Deduplicate to one best PDB per fam_id (preferring exact MD5 or higher pLDDT / longer protein)
     print("=== [3/3] Writing b3_pdb_manifest.parquet ===", flush=True)
     best_by_fam: dict[str, dict] = {}
     n_unmapped = 0
+    join_counts = Counter()
     for r in pdb_rows:
-        ml = id_to_md5_len.get(r["protein_id"])
-        if ml is None:
-            n_unmapped += 1
-            continue
-        md5 = ml[0]
-        fm = md5_to_fam.get(md5)
-        if fm is None:
-            n_unmapped += 1
-            continue
-        fid, tier, pfx, nlin = fm
+        pid = r["protein_id"]
+        ml = id_to_md5_len.get(pid)
+        md5 = ml[0] if ml is not None else ""
+        fm = md5_to_fam.get(md5) if md5 else None
+        if fm is not None:
+            fid, tier, pfx, nlin = fm
+            jmethod = "EXACT_REP_MD5"
+            mfident = 1.0
+        else:
+            cm = coord_to_fam.get(pid)
+            if cm is None:
+                n_unmapped += 1
+                continue
+            fid, tier, pfx, nlin, mfident = cm
+            jmethod = "EXACT_EQ_GENE_COORD"
+        join_counts[jmethod] += 1
         rec = {
             "fam_id": fid,
             "v95_tier": tier,
             "id_prefix": pfx,
             "n_lineages": nlin,
-            "protein_id": r["protein_id"],
+            "join_method": jmethod,
+            "member_match_fident": round(mfident, 4),
+            "protein_id": pid,
             "cohort_tag": r["cohort_tag"],
             "source_archive": r["source_archive"],
             "chunk_tar": r["chunk_tar"],
@@ -216,7 +280,9 @@ COPY (
             "aa_md5": md5,
         }
         prev = best_by_fam.get(fid)
-        if prev is None or (rec["mean_plddt"], rec["aa_len"]) > (prev["mean_plddt"], prev["aa_len"]):
+        rank_new = (1 if jmethod == "EXACT_REP_MD5" else 0, rec["mean_plddt"], rec["aa_len"])
+        rank_old = (1 if prev["join_method"] == "EXACT_REP_MD5" else 0, prev["mean_plddt"], prev["aa_len"]) if prev else None
+        if prev is None or rank_new > rank_old:
             best_by_fam[fid] = rec
 
     final_rows = [best_by_fam[k] for k in sorted(best_by_fam.keys())]
@@ -227,6 +293,7 @@ COPY (
     c_len200_pl70 = Counter(r["cohort_tag"] for r in final_rows if r["aa_len"] >= 200 and r["mean_plddt"] >= 0.70)
     c_len250_pl70 = Counter(r["cohort_tag"] for r in final_rows if r["aa_len"] >= 250 and r["mean_plddt"] >= 0.70)
     c_prefix = Counter((r["cohort_tag"], r["id_prefix"]) for r in final_rows)
+    c_jmeth = Counter(r["join_method"] for r in final_rows)
 
     audit = {
         "step": "stage_b_b3_pdb_manifest",
@@ -234,7 +301,9 @@ COPY (
         "wall_seconds": round(time.time() - t0, 2),
         "n_raw_pdb_rows": len(pdb_rows),
         "n_unmapped_raw_rows": n_unmapped,
+        "raw_join_methods": dict(join_counts),
         "n_unique_fams_mapped": len(final_rows),
+        "unique_join_methods": dict(c_jmeth),
         "by_cohort": dict(c_cohort),
         "by_cohort_len_ge200_plddt_ge70": dict(c_len200_pl70),
         "by_cohort_len_ge250_plddt_ge70": dict(c_len250_pl70),
