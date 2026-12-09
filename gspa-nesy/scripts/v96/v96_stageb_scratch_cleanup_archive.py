@@ -90,22 +90,30 @@ def move_dir_verified(src: Path, dst: Path, check_frozen_json: bool = False) -> 
         src_hashes[str(rel)] = sh_dst
         tot_bytes += df.stat().st_size
 
-    # Verify FROZEN.json embedded SHA-256s if requested
+    # Verify ALL embedded SHA-256s anywhere in FROZEN.json (handles files/outputs/artifacts dicts & lists)
     if check_frozen_json and (dst / "FROZEN.json").exists():
         fmeta = json.loads((dst / "FROZEN.json").read_text())
-        fdict = fmeta.get("files", {})
-        if isinstance(fdict, dict):
-            for fname, info in fdict.items():
-                if isinstance(info, dict) and "sha256" in info:
-                    fp = dst / fname
-                    if fp.exists():
-                        assert sha256_file(fp) == info["sha256"], f"FROZEN.json SHA mismatch on {fp}!"
-        elif isinstance(fdict, list):
-            for info in fdict:
-                if isinstance(info, dict) and "sha256" in info and "name" in info:
-                    fp = dst / info["name"]
-                    if fp.exists():
-                        assert sha256_file(fp) == info["sha256"], f"FROZEN.json SHA mismatch on {fp}!"
+        def _walk_verify(obj, parent_key: str = "") -> None:
+            if isinstance(obj, dict):
+                if "sha256" in obj and isinstance(obj["sha256"], str) and len(obj["sha256"]) == 64:
+                    cand_names = []
+                    for k in ("name", "file", "filename", "path"):
+                        v = obj.get(k)
+                        if isinstance(v, str) and v:
+                            cand_names.append(Path(v).name)
+                    if parent_key:
+                        cand_names.append(Path(parent_key).name)
+                    for cname in cand_names:
+                        fp = dst / cname
+                        if fp.exists():
+                            assert sha256_file(fp) == obj["sha256"], f"FROZEN.json SHA mismatch on {fp}!"
+                            break
+                for k, v in obj.items():
+                    _walk_verify(v, k)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _walk_verify(item, parent_key)
+        _walk_verify(fmeta)
 
     # All checksums verified! Safe to remove scratch files & leave MOVED_TO.txt
     for f in files:
@@ -165,22 +173,25 @@ def main() -> None:
             moved_records.append(rec)
             print(f"  MOVED {rec['old_path']} -> {rec['new_path']} ({rec['n_files']} files, {rec['bytes']/(1<<20):.1f} MB)", flush=True)
 
-    # Move b4c_rcsb_nr30_pdbs.tar.gz separately into /project/.../refs/b4c_rcsb_pdbs/ before removing work/stage_b_b4c_multidom
-    b4c_tar = SCRATCH_V96 / "work/stage_b_b4c_multidom/b4c_rcsb_nr30_pdbs.tar.gz"
-    if b4c_tar.exists():
-        dst_tar = PROJ_V96 / "refs/b4c_rcsb_nr30_pdbs.tar.gz"
-        dst_tar.parent.mkdir(parents=True, exist_ok=True)
-        sh1 = sha256_file(b4c_tar)
-        shutil.copy2(b4c_tar, dst_tar)
-        sh2 = sha256_file(dst_tar)
-        assert sh1 == sh2
-        sz = dst_tar.stat().st_size
-        b4c_tar.unlink()
-        moved_records.append({
-            "old_path": str(b4c_tar), "new_path": str(dst_tar),
-            "n_files": 1, "bytes": sz, "verified_sha256": True,
-        })
-        print(f"  MOVED {b4c_tar} -> {dst_tar} ({sz/(1<<20):.1f} MB)", flush=True)
+    # Also save b3_pdb_manifest.parquet into /project/.../refs/ before deleting work/stage_b_b3_domain_chop
+    for ref_file, dst_rel in (
+        (SCRATCH_V96 / "work/stage_b_b4c_multidom/b4c_rcsb_nr30_pdbs.tar.gz", "refs/b4c_rcsb_nr30_pdbs.tar.gz"),
+        (SCRATCH_V96 / "work/stage_b_b3_domain_chop/b3_pdb_manifest.parquet", "refs/b3_pdb_manifest.parquet"),
+    ):
+        if ref_file.exists():
+            dst_f = PROJ_V96 / dst_rel
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            sh1 = sha256_file(ref_file)
+            shutil.copy2(ref_file, dst_f)
+            sh2 = sha256_file(dst_f)
+            assert sh1 == sh2
+            sz = dst_f.stat().st_size
+            ref_file.unlink()
+            moved_records.append({
+                "old_path": str(ref_file), "new_path": str(dst_f),
+                "n_files": 1, "bytes": sz, "verified_sha256": True,
+            })
+            print(f"  MOVED {ref_file} -> {dst_f} ({sz/(1<<20):.1f} MB)", flush=True)
 
     # 4. Remove redundant scratch work/ folders of already-frozen Stage A & Stage B steps (ONLY after verifying /project copies!)
     print("=== [4/5] Removing redundant scratch work/ intermediates of finished & archived steps ===", flush=True)
@@ -281,16 +292,27 @@ def main() -> None:
             print(f"  PACKED & MOVED {len(log_files)} logs ({raw_b/(1<<20):.2f} MB -> {tar_sz/(1<<20):.2f} MB) to {proj_logs / tar_name}", flush=True)
 
     after = dir_stats(SCRATCH_V96)
+    base_4e2_p = PROJ_V96 / "scratch_baseline_before_4e2_cleanup.json"
+    base_4e2 = json.loads(base_4e2_p.read_text()) if base_4e2_p.exists() else None
     audit = {
         "step": "stage_b_scratch_cleanup_and_archive",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": round(time.time() - t0, 2),
         "eval_sealed_untouched": True,
         "eval_shared_untouched": True,
+        "baseline_before_4e2_cleanup": base_4e2,
         "before_scratch_implementer": before,
         "after_scratch_implementer": after,
-        "freed_bytes": before["TOTAL_IMPLEMENTER_DIRS"]["bytes"] - after["TOTAL_IMPLEMENTER_DIRS"]["bytes"],
-        "freed_files": before["TOTAL_IMPLEMENTER_DIRS"]["files"] - after["TOTAL_IMPLEMENTER_DIRS"]["files"],
+        "freed_bytes_this_job": before["TOTAL_IMPLEMENTER_DIRS"]["bytes"] - after["TOTAL_IMPLEMENTER_DIRS"]["bytes"],
+        "freed_files_this_job": before["TOTAL_IMPLEMENTER_DIRS"]["files"] - after["TOTAL_IMPLEMENTER_DIRS"]["files"],
+        "freed_bytes_total_since_4e2_baseline": (
+            (base_4e2["before_scratch_implementer"]["TOTAL_IMPLEMENTER_DIRS"]["bytes"] - after["TOTAL_IMPLEMENTER_DIRS"]["bytes"])
+            if base_4e2 else None
+        ),
+        "freed_files_total_since_4e2_baseline": (
+            (base_4e2["before_scratch_implementer"]["TOTAL_IMPLEMENTER_DIRS"]["files"] - after["TOTAL_IMPLEMENTER_DIRS"]["files"])
+            if base_4e2 else None
+        ),
         "moved_to_project": moved_records,
         "removed_work_intermediates": removed_records,
     }

@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -281,11 +282,9 @@ def main() -> None:
     tmp_dir.mkdir(parents=True, exist_ok=True)
     ddb_tmp.mkdir(parents=True, exist_ok=True)
 
-    # Load worker module dynamically from SCRIPT_DIR for skipped-window inspection & code equivalence check
-    w_spec = importlib.util.spec_from_file_location("b4e2_worker", Path(args.script_dir) / "v96_stageb_b4e2_worker.py")
-    assert w_spec and w_spec.loader
-    worker_mod = importlib.util.module_from_spec(w_spec)
-    w_spec.loader.exec_module(worker_mod)
+    # Load worker module via sys.path so multiprocessing ProcessPoolExecutor can pickle its worker functions cleanly
+    sys.path.insert(0, str(Path(args.script_dir)))
+    import v96_stageb_b4e2_worker as worker_mod
 
     try:
         # 1. Verify all 64 shards completed cleanly
