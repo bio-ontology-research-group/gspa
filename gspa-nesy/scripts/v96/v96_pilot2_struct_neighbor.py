@@ -245,13 +245,13 @@ def load_reference_maps() -> dict:
     for gid, e3s in go_sub_ec3.items():
         if len(e3s) == 1 and ia_map.get(gid, 0.0) >= 2.0:
             go_excl_ec3[gid] = next(iter(e3s))
-    # Propagate exclusive EC1/EC3 downward to more-specific descendants so veto never breaks GO DAG monotonicity!
+    # Propagate exclusive EC1/EC3 downward to ALL more-specific descendants (any IA) so veto never breaks GO DAG monotonicity!
     for gid, ancs in dag_anc.items():
-        if gid not in go_excl_ec1 and ia_map.get(gid, 0.0) >= 2.0:
+        if gid not in go_excl_ec1:
             anc_e1 = {go_excl_ec1[a] for a in ancs if a in go_excl_ec1}
             if len(anc_e1) == 1:
                 go_excl_ec1[gid] = next(iter(anc_e1))
-        if gid not in go_excl_ec3 and ia_map.get(gid, 0.0) >= 2.0:
+        if gid not in go_excl_ec3:
             anc_e3 = {go_excl_ec3[a] for a in ancs if a in go_excl_ec3}
             if len(anc_e3) == 1:
                 go_excl_ec3[gid] = next(iter(anc_e3))
@@ -901,7 +901,7 @@ def compute_veto_for_target(
         and fp["ec3_purity"] >= params["veto_ec3_min_purity"]
         and fp["ec3_margin"] >= params["veto_ec3_min_margin"]
     )
-    vetoes: list[tuple[str, float, float, str]] = []
+    vetoed_map: dict[str, tuple[float, float, str]] = {}
     for gid, p_before in base_gos:
         if p_before < 0.20:
             continue
@@ -909,15 +909,33 @@ def compute_veto_for_target(
         if e1 is not None and e1 not in all_e1 and e1 not in nb_e1:
             p_after = round(p_before * params["veto_alpha_ec1"], 4)
             if p_after < p_before:
-                vetoes.append((gid, p_before, p_after, f"EC1_DISAGREE_V951_{e1}_VS_FOLD_{fp['top_ec1']}"))
+                vetoed_map[gid] = (p_before, p_after, f"EC1_DISAGREE_V951_{e1}_VS_FOLD_{fp['top_ec1']}")
             continue
         if can_ec3_veto:
             e3 = go_excl_ec3.get(gid)
             if e3 is not None and e3 not in all_e3 and e3 not in nb_e3:
                 p_after = round(p_before * params["veto_alpha_ec3"], 4)
                 if p_after < p_before:
-                    vetoes.append((gid, p_before, p_after, f"EC3_DISAGREE_V951_{e3}_VS_FOLD_{fp['top_ec3']}"))
-    return vetoes
+                    vetoed_map[gid] = (p_before, p_after, f"EC3_DISAGREE_V951_{e3}_VS_FOLD_{fp['top_ec3']}")
+
+    # Strict GO DAG monotonicity enforcement: if any ancestor was vetoed to p_anc, cap every descendant to <= p_anc!
+    if vetoed_map:
+        dag_anc = refs["dag_anc"]
+        for gid, p_before in base_gos:
+            if p_before < 0.20:
+                continue
+            cur_p = vetoed_map[gid][1] if gid in vetoed_map else p_before
+            min_anc_p = cur_p
+            for anc in dag_anc.get(gid, ()):
+                if anc != gid and anc in vetoed_map:
+                    ap = vetoed_map[anc][1]
+                    if ap < min_anc_p:
+                        min_anc_p = ap
+            if min_anc_p < cur_p:
+                reason = vetoed_map[gid][2] if gid in vetoed_map else "DAG_MONOTONICITY_CAP_UNDER_VETOED_ANCESTOR"
+                vetoed_map[gid] = (p_before, min_anc_p, reason)
+
+    return [(gid, pb, pa_v, reason) for gid, (pb, pa_v, reason) in vetoed_map.items()]
 
 
 def calibrate_and_validate_on_dev(
