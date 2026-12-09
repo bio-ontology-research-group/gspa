@@ -162,13 +162,14 @@ def extract_windows_for_genome(gid: str, raw_bytes: bytes, is_gz: int, g_by_c: d
     return wins
 
 
-def run_cmscan_file(fa_path: str, tbl_path: str) -> list[tuple]:
+def run_cmscan_file(fa_path: str, tbl_path: str, timeout_sec: float | None = None) -> list[tuple]:
     if not os.path.exists(fa_path) or os.path.getsize(fa_path) == 0:
         return []
     subprocess.run(
         [CMSCAN, "--rfam", "--cut_ga", "--nohmmonly", "--toponly", "--cpu", "1", "--tblout", tbl_path, _CM_PATH, fa_path],
         stdout=subprocess.DEVNULL,
         check=True,
+        timeout=timeout_sec,
     )
     hits = []
     with open(tbl_path) as f:
@@ -180,6 +181,36 @@ def run_cmscan_file(fa_path: str, tbl_path: str) -> list[tuple]:
                 continue
             hits.append((ps[2], ps[1], int(ps[7]), int(ps[8]), float(ps[14]), float(ps[15])))
     return hits
+
+
+def run_cmscan_safe(
+    win_pairs: list[tuple[str, str]],
+    fa_p: str,
+    tbl_p: str,
+    arm_name: str,
+    timeout_sec: float,
+    skipped_log: list[dict],
+) -> list[tuple]:
+    """Run cmscan with timeout; if a pathological repeat sequence hangs cmscan, recursively binary-bisect
+    so 100% of normal windows are scanned and ONLY the exact hanging window(s) (>25s single-window) are skipped and logged."""
+    if not win_pairs:
+        return []
+    with open(fa_p, "wt", buffering=1 << 20) as f:
+        for wid, seq in win_pairs:
+            f.write(f">{wid}\n{seq}\n")
+    try:
+        return run_cmscan_file(fa_p, tbl_p, timeout_sec=timeout_sec)
+    except subprocess.TimeoutExpired:
+        if len(win_pairs) == 1:
+            wid, seq = win_pairs[0]
+            skipped_log.append({"arm": arm_name, "wid": wid, "len": len(seq), "timeout_sec": timeout_sec})
+            print(f"  [TIMEOUT SKIP] arm={arm_name} wid={wid} len={len(seq)} (>{timeout_sec}s single window)", flush=True)
+            return []
+        mid = len(win_pairs) // 2
+        sub_t = max(25.0, min(timeout_sec * 0.65, max(25.0, len(win_pairs) * 0.02)))
+        left = run_cmscan_safe(win_pairs[:mid], fa_p, tbl_p, arm_name, sub_t, skipped_log)
+        right = run_cmscan_safe(win_pairs[mid:], fa_p, tbl_p, arm_name, sub_t, skipped_log)
+        return left + right
 
 
 def _scan_direct_worker(args: tuple[int, list[tuple], dict[str, dict[str, list[tuple]]], str, int]) -> dict:
@@ -222,30 +253,26 @@ def _scan_direct_worker(args: tuple[int, list[tuple], dict[str, dict[str, list[t
             fh.close()
 
     if not all_wins:
-        return {"n_gen": n_gen, "n_wins": 0, "bp": 0, "real": [], "shuf": [], "rev": [], "t_real": 0.0, "t_shuf": 0.0, "t_rev": 0.0}
+        return {"n_gen": n_gen, "n_wins": 0, "bp": 0, "real": [], "shuf": [], "rev": [], "skipped": [], "t_real": 0.0, "t_shuf": 0.0, "t_rev": 0.0}
 
-    # 1. real
+    skipped_log: list[dict] = []
+    # 1. real (450s bucket timeout -> binary bisect only if pathological sequence hangs cmscan!)
     t0 = time.time()
-    with open(fa_p, "wt", buffering=1 << 20) as f:
-        for wid, seq in all_wins:
-            f.write(f">{wid}\n{seq}\n")
-    h_real = run_cmscan_file(fa_p, tbl_p)
+    h_real = run_cmscan_safe(all_wins, fa_p, tbl_p, "real", 450.0, skipped_log)
     t_real = time.time() - t0
 
     # 2. shuffled_genome (overwrite same /dev/shm file!)
     t0 = time.time()
-    with open(fa_p, "wt", buffering=1 << 20) as f:
-        for wid, seq in all_wins:
-            f.write(f">{wid}\n{altschul_erickson_dinuc_shuffle(seq, rng)}\n")
-    h_shuf = run_cmscan_file(fa_p, tbl_p)
+    shuf_pairs = [(wid, altschul_erickson_dinuc_shuffle(seq, rng)) for wid, seq in all_wins]
+    h_shuf = run_cmscan_safe(shuf_pairs, fa_p, tbl_p, "shuffled_genome", 450.0, skipped_log)
+    del shuf_pairs
     t_shuf = time.time() - t0
 
     # 3. reversed_upstream (overwrite same /dev/shm file!)
     t0 = time.time()
-    with open(fa_p, "wt", buffering=1 << 20) as f:
-        for wid, seq in all_wins:
-            f.write(f">{wid}\n{seq[::-1]}\n")
-    h_rev = run_cmscan_file(fa_p, tbl_p)
+    rev_pairs = [(wid, seq[::-1]) for wid, seq in all_wins]
+    h_rev = run_cmscan_safe(rev_pairs, fa_p, tbl_p, "reversed_upstream", 450.0, skipped_log)
+    del rev_pairs
     t_rev = time.time() - t0
 
     for p in (fa_p, tbl_p):
@@ -254,7 +281,7 @@ def _scan_direct_worker(args: tuple[int, list[tuple], dict[str, dict[str, list[t
 
     return {
         "n_gen": n_gen, "n_wins": len(all_wins), "bp": total_bp,
-        "real": h_real, "shuf": h_shuf, "rev": h_rev,
+        "real": h_real, "shuf": h_shuf, "rev": h_rev, "skipped": skipped_log,
         "t_real": t_real, "t_shuf": t_shuf, "t_rev": t_rev,
     }
 
@@ -426,6 +453,7 @@ def main() -> None:
         hits_real: list[tuple] = []
         hits_shuf: list[tuple] = []
         hits_rev: list[tuple] = []
+        skipped_windows: list[dict] = []
         n_gen_scanned = 0
         n_wins_total = 0
         total_bp = 0
@@ -480,6 +508,7 @@ def main() -> None:
                     hits_real.extend(res["real"])
                     hits_shuf.extend(res["shuf"])
                     hits_rev.extend(res["rev"])
+                    skipped_windows.extend(res.get("skipped", ()))
 
         if atb_rows:
             by_tar: dict[str, dict[str, str]] = defaultdict(dict)
@@ -565,6 +594,7 @@ def main() -> None:
             "total_mbp": round(total_bp / 1e6, 2),
             "raw_ga_hits": {"real": len(hits_real), "shuffled_genome": len(hits_shuf), "reversed_upstream": len(hits_rev)},
             "linked_rows_by_arm": dict(arm_link_counts),
+            "skipped_timeout_windows": skipped_windows,
             "out_parquet_bytes": out_pq.stat().st_size,
         }
         (hits_dir / f"stats_s{shard:02d}.json").write_text(json.dumps(st, indent=2) + "\n")
