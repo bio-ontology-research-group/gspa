@@ -41,6 +41,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import random
 import re
@@ -64,6 +65,7 @@ P2_TARGETS_TSV = ROOT / "gspa-v9.6/eval/pilot2_harness/targets_pilot2.tsv"
 SB_TARGETS_TSV = ROOT / "gspa-v9.6/eval/stage_b/targets_stageB.tsv"
 
 P2_FROZEN_PARAMS = ROOT / "gspa-v9.6/stage_a_predictions/pilot2_struct_neighbor/pilot2_frozen_params.json"
+B2_FROZEN_CAL = ROOT / "gspa-v9.6/stage_b_predictions/b2_chem_recal/b2_chem_calibrator.json"
 SPROT_META = ROOT / "gspa-ml-v5/refs/sprot_all_tax_ec_go.tsv.gz"
 HUB_AUDIT_PQ = ROOT / "gspa-ml-v5/out/v5_c1_foldseek_template_hub_audit.parquet"
 
@@ -458,20 +460,54 @@ def load_sprot_and_hub() -> tuple[dict, dict]:
     return sprot_ec, tpl_qc
 
 
+def score_b2_frozen(
+    fi: float, bits: float, pur: float, mar: float, qcov: float, tcov: float, ev: float, n_hits: int, w: list[float]
+) -> float:
+    """Apply FROZEN Step 2 b2_chem_calibrator.json logreg_continuous weights with ZERO refit (is_t1=0, is_fs=1)."""
+    ev_c = max(1e-300, float(ev))
+    neg_log10_ev = min(50.0, -math.log10(ev_c)) / 20.0
+    l_bits = math.log1p(max(0.0, bits) / 100.0)
+    x = [
+        1.0,
+        fi,
+        min(fi, 0.15),
+        max(0.0, min(fi, 0.30) - 0.15),
+        max(0.0, fi - 0.30),
+        l_bits,
+        neg_log10_ev,
+        pur,
+        math.log1p(max(0.0, mar) / 50.0),
+        min(qcov, tcov),
+        math.log1p(float(n_hits)),
+        0.0,   # is_t1prok = 0 (Swiss-Prot 3D structure search)
+        1.0,   # is_foldseek_sprot = 1 (3D PDB Foldseek vs Swiss-Prot)
+        0.0,   # is_t1prok * fident
+        0.0,   # is_t1prok * log1p(bits/100)
+        fi,    # is_foldseek_sprot * fident
+    ]
+    z = sum(wi * xi for wi, xi in zip(w, x))
+    z = max(-30.0, min(30.0, z))
+    p = 1.0 / (1.0 + math.exp(-z))
+    return round(max(0.01, min(0.995, p)), 4)
+
+
 def score_sprot_hits_frozen_pilot2(
     tsv_path: Path,
     known_qids: set[str],
     sprot_ec: dict,
     tpl_qc: dict,
     p2_params: dict,
-) -> tuple[dict[str, dict], dict]:
-    """Apply EXACT frozen Pilot 2 non-hub fold accumulation & EC3/EC4 gates per query_id (fam_id or domain_id)."""
+    b2_weights: list[float],
+) -> tuple[dict[str, dict], dict[str, dict], dict]:
+    """Apply EXACT frozen Pilot 2 non-hub fold accumulation & EC3/EC4 gates + frozen Step 2 b2 score (zero refit).
+    Also returns best raw Swiss-Prot hit (any protein, EC or non-EC) per query_id for descriptive dark-half recovery."""
     ec3_acc: dict[str, dict[str, list]] = defaultdict(dict)
     ec4_acc: dict[str, dict[str, list]] = defaultdict(dict)
+    raw_best: dict[str, dict] = {}
     stats = {"raw_rows": 0, "unmatched_qids": 0, "matched_qids": 0}
 
     if not tsv_path.exists():
-        return {}, stats
+        return {}, {}, stats
 
     matched_set = set()
     with open(tsv_path, "rt", buffering=8 << 20) as f:
@@ -489,15 +525,31 @@ def score_sprot_hits_frozen_pilot2(
             # Strip AF-/version wrappers if any (fsdb_sprot217k uses bare UniProt accessions)
             if target.startswith("AF-") and "-F" in target:
                 target = target.split("-")[1]
-            if tpl_qc.get(target, "UNKNOWN").startswith("HUB_"):
+            fident, bits, ev, qcov, tcov = float(ps[2]), float(ps[3]), float(ps[4]), float(ps[5]), float(ps[6])
+            if fident > 1.0:
+                fident /= 100.0
+            is_hub = tpl_qc.get(target, "UNKNOWN").startswith("HUB_")
+
+            # Track best raw Swiss-Prot hit (excluding HUB_ templates) for descriptive dark-half hit recovery
+            if not is_hub:
+                prev_raw = raw_best.get(qid)
+                if prev_raw is None or bits > prev_raw["bits"]:
+                    raw_best[qid] = {
+                        "sprot_target": target,
+                        "fident": round(fident, 4),
+                        "bits": round(bits, 2),
+                        "evalue": ev,
+                        "qcov": round(qcov, 4),
+                        "tcov": round(tcov, 4),
+                        "has_sprot_ec": target in sprot_ec,
+                    }
+
+            if is_hub:
                 continue
             sp = sprot_ec.get(target)
             if sp is None:
                 continue
             _, e3s, e4s, dom = sp
-            fident, bits, ev, qcov, tcov = float(ps[2]), float(ps[3]), float(ps[4]), float(ps[5]), float(ps[6])
-            if fident > 1.0:
-                fident /= 100.0
             if bits < 80.0 or ev > 1e-3:
                 continue
             if dom == "Eukarya" and fident < 0.20 and bits < 250.0:
@@ -507,9 +559,10 @@ def score_sprot_hits_frozen_pilot2(
             for e3 in e3s:
                 cur = d3.get(e3)
                 if cur is None:
-                    d3[e3] = [bits, bits, ev, target, qcov, tcov, fident]
+                    d3[e3] = [bits, bits, ev, target, qcov, tcov, fident, 1]
                 else:
                     cur[1] += bits
+                    cur[7] += 1
                     if bits > cur[0]:
                         cur[0] = bits; cur[2] = ev; cur[3] = target
                         cur[4] = qcov; cur[5] = tcov; cur[6] = fident
@@ -533,7 +586,8 @@ def score_sprot_hits_frozen_pilot2(
 
         b_tier = "hi" if top_v[0] >= 350.0 else ("mid" if top_v[0] >= 200.0 else "lo")
         p_tier = "pure" if purity >= 0.85 else "mix"
-        sc = float(p2_params["chem_cal"].get(f"sprot|{b_tier}|{p_tier}", p2_params["chem_cal"]["default"]))
+        sc_old = float(p2_params["chem_cal"].get(f"sprot|{b_tier}|{p_tier}", p2_params["chem_cal"]["default"]))
+        sc_b2 = score_b2_frozen(top_v[6], top_v[0], purity, margin, top_v[4], top_v[5], top_v[2], top_v[7], b2_weights)
 
         ec4s_in_top = [(e4, v) for e4, v in ec4_acc.get(qid, {}).items() if e4.startswith(top_ec3[:-1])]
         ec4s_in_top.sort(key=lambda kv: (-kv[1][0], kv[0]))
@@ -550,7 +604,8 @@ def score_sprot_hits_frozen_pilot2(
                 "assertion_type": "CHEMISTRY_CLASS_FOLD",
                 "statement_kind": "EC",
                 "statement": top_ec3,
-                "score": sc,
+                "score": sc_b2,
+                "score_old_pilot2": sc_old,
                 "fold_hit_id": top_v[3],
                 "fold_evalue": top_v[2],
                 "best_fident": round(top_v[6], 4),
@@ -569,7 +624,8 @@ def score_sprot_hits_frozen_pilot2(
                 "assertion_type": "EXACT_ACTIVITY_FOLD_ONLY",
                 "statement_kind": "EC",
                 "statement": best_ec4,
-                "score": sc,
+                "score": sc_b2,
+                "score_old_pilot2": sc_old,
                 "fold_hit_id": best_ec4_v[2],
                 "fold_evalue": best_ec4_v[1],
                 "best_fident": round(best_ec4_v[5], 4),
@@ -581,7 +637,7 @@ def score_sprot_hits_frozen_pilot2(
             })
         if calls:
             out[qid] = {"calls": calls}
-    return out, stats
+    return out, raw_best, stats
 
 
 def parse_pdb100_best(tsv_path: Path, known_qids: set[str]) -> tuple[dict[str, dict], dict]:
@@ -752,23 +808,27 @@ def run_full_trial(targets_path: Path) -> None:
     t_fs_p100_dom = run_foldseek_easy_search(dom_dir, "/pdb100/pdb", tsv_p100_dom, job_tmp / "fs_t4", 192, True)
     print(f"  Foldseek pdb100 chopped:            {t_fs_p100_dom:.1f}s", flush=True)
 
-    # 5. Apply FROZEN Pilot 2 fold gates UNCHANGED + build same-part random_fold_hit controls
-    print("=== [5/6] Applying frozen Pilot 2 fold gates & building same-part controls ===", flush=True)
+    # 5. Apply FROZEN Pilot 2 fold gates UNCHANGED + frozen b2 score + build same-(part,cohort) random_fold_hit controls
+    print("=== [5/6] Applying frozen Pilot 2 fold gates + b2 score & building same-cohort controls ===", flush=True)
     p2_params = json.loads(P2_FROZEN_PARAMS.read_text())
+    b2_cal = json.loads(B2_FROZEN_CAL.read_text())
+    b2_weights = b2_cal["fitted_on_all_dev"]["logreg_weights"]
     sprot_ec, tpl_qc = load_sprot_and_hub()
 
     known_full = set(t_meta.keys())
     known_dom = set(dom_meta_by_id.keys())
-    calls_full, st_sp_full = score_sprot_hits_frozen_pilot2(tsv_sp_full, known_full, sprot_ec, tpl_qc, p2_params)
-    calls_dom, st_sp_dom = score_sprot_hits_frozen_pilot2(tsv_sp_dom, known_dom, sprot_ec, tpl_qc, p2_params)
+    calls_full, sp_raw_full, st_sp_full = score_sprot_hits_frozen_pilot2(tsv_sp_full, known_full, sprot_ec, tpl_qc, p2_params, b2_weights)
+    calls_dom, sp_raw_dom, st_sp_dom = score_sprot_hits_frozen_pilot2(tsv_sp_dom, known_dom, sprot_ec, tpl_qc, p2_params, b2_weights)
 
-    # Same-part one-to-one random_fold_hit permutation (zero cross-part, zero self!)
+    # Same-(part, cohort/stratum) one-to-one random_fold_hit permutation (zero cross-cohort, zero self!)
     rng = random.Random(SEED)
-    by_part: dict[str, list[str]] = defaultdict(list)
+    by_grp: dict[tuple[str, str], list[str]] = defaultdict(list)
+    by_cohort: dict[str, list[str]] = defaultdict(list)
     for fid, m in sorted(t_meta.items()):
-        by_part[m["part"]].append(fid)
+        by_grp[(m["part"], m["stratum"])].append(fid)
+        by_cohort[m["stratum"] or m["part"]].append(fid)
     perm_map: dict[str, str] = {}
-    for part, fids in by_part.items():
+    for grp, fids in by_grp.items():
         shuf = list(fids)
         rng.shuffle(shuf)
         for i, fid in enumerate(fids):
@@ -777,6 +837,7 @@ def run_full_trial(targets_path: Path) -> None:
                 shuf[i], shuf[j] = shuf[j], shuf[i]
         for fid, donor in zip(fids, shuf):
             assert t_meta[fid]["part"] == t_meta[donor]["part"]
+            assert t_meta[fid]["stratum"] == t_meta[donor]["stratum"]
             assert fid != donor
             perm_map[fid] = donor
 
@@ -786,6 +847,7 @@ def run_full_trial(targets_path: Path) -> None:
     def emit_ec(target_fid: str, donor_fid: str, arm: str, is_chopped: bool):
         n_lin = int(man_by_fam[target_fid]["n_lineages"])
         fi = full_info_by_fam[target_fid]
+        coh = t_meta[target_fid]["stratum"] or man_by_fam[target_fid]["cohort_tag"]
         if not is_chopped:
             cobj = calls_full.get(donor_fid)
             if not cobj:
@@ -793,6 +855,8 @@ def run_full_trial(targets_path: Path) -> None:
             for c in cobj["calls"]:
                 ec_rows.append({
                     "fam_id": target_fid,
+                    "cohort": coh,
+                    "domain_idx": 0,
                     "domain_id": None,
                     "domain_start": 1,
                     "domain_end": fi["nres"],
@@ -802,6 +866,7 @@ def run_full_trial(targets_path: Path) -> None:
                     "statement_kind": c["statement_kind"],
                     "statement": c["statement"],
                     "score": c["score"],
+                    "score_old_pilot2": c["score_old_pilot2"],
                     "evidence_source": "FOLDSEEK_SPROT217K_FULL",
                     "n_lineages": n_lin,
                     "fold_hit_id": c["fold_hit_id"],
@@ -815,7 +880,7 @@ def run_full_trial(targets_path: Path) -> None:
                     "ec3_margin": c["ec3_margin"],
                     "arm": arm,
                 })
-                ec_counts[(arm, c["assertion_type"], t_meta[target_fid]["part"])] += 1
+                ec_counts[(arm, c["assertion_type"], coh)] += 1
         else:
             for did in dom_ids_by_fam.get(donor_fid, []):
                 cobj = calls_dom.get(did)
@@ -825,6 +890,8 @@ def run_full_trial(targets_path: Path) -> None:
                 for c in cobj["calls"]:
                     ec_rows.append({
                         "fam_id": target_fid,
+                        "cohort": coh,
+                        "domain_idx": dm["domain_idx"],
                         "domain_id": did if arm == "chopped" else f"{target_fid}__RAND_D{dm['domain_idx']}",
                         "domain_start": dm["domain_start"],
                         "domain_end": dm["domain_end"],
@@ -834,6 +901,7 @@ def run_full_trial(targets_path: Path) -> None:
                         "statement_kind": c["statement_kind"],
                         "statement": c["statement"],
                         "score": c["score"],
+                        "score_old_pilot2": c["score_old_pilot2"],
                         "evidence_source": "FOLDSEEK_SPROT217K_MERIZO",
                         "n_lineages": n_lin,
                         "fold_hit_id": c["fold_hit_id"],
@@ -847,7 +915,7 @@ def run_full_trial(targets_path: Path) -> None:
                         "ec3_margin": c["ec3_margin"],
                         "arm": arm,
                     })
-                    ec_counts[(arm, c["assertion_type"], t_meta[target_fid]["part"])] += 1
+                    ec_counts[(arm, c["assertion_type"], coh)] += 1
 
     for fid in sorted(t_meta.keys()):
         donor = perm_map[fid]
@@ -856,9 +924,40 @@ def run_full_trial(targets_path: Path) -> None:
         emit_ec(fid, donor, "full_chain_random_fold_hit", False)
         emit_ec(fid, donor, "chopped_random_fold_hit", True)
 
-    # Hard check: ZERO banned catalog families used as donors
+    # Hard check: ZERO banned catalog families used as donors & unique (fam_id, arm, domain_idx, assertion_type)
     n_ban_donors = sum(1 for r in ec_rows if r["fold_hit_id"] in ban_fams)
     assert n_ban_donors == 0, f"BLINDNESS VIOLATION: {n_ban_donors} banned donors!"
+    pk_set = {(r["fam_id"], r["arm"], r["domain_idx"], r["assertion_type"]) for r in ec_rows}
+    assert len(pk_set) == len(ec_rows), f"Duplicate (fam_id, arm, domain_idx, assertion_type): {len(ec_rows)} vs {len(pk_set)}"
+
+    # Build descriptive Swiss-Prot best-hit table (full_chain vs chopped) for dark-half hit recovery
+    sp_best_rows = []
+    for fid in sorted(t_meta.keys()):
+        fi = full_info_by_fam[fid]
+        coh = t_meta[fid]["stratum"] or man_by_fam[fid]["cohort_tag"]
+        hf = sp_raw_full.get(fid)
+        if hf is not None:
+            sp_best_rows.append({
+                "fam_id": fid, "part": t_meta[fid]["part"], "cohort": coh,
+                "domain_idx": 0, "domain_id": None, "domain_start": 1, "domain_end": fi["nres"],
+                "n_domains": fi["n_domains"], "domain_plddt": fi["full_plddt"],
+                "sprot_target": hf["sprot_target"], "bits": hf["bits"], "evalue": hf["evalue"],
+                "fident": hf["fident"], "qcov": hf["qcov"], "tcov": hf["tcov"],
+                "has_sprot_ec": hf["has_sprot_ec"], "arm": "full_chain",
+            })
+        for did in dom_ids_by_fam.get(fid, []):
+            hd = sp_raw_dom.get(did)
+            if hd is not None:
+                dm = dom_meta_by_id[did]
+                sp_best_rows.append({
+                    "fam_id": fid, "part": t_meta[fid]["part"], "cohort": coh,
+                    "domain_idx": dm["domain_idx"], "domain_id": did,
+                    "domain_start": dm["domain_start"], "domain_end": dm["domain_end"],
+                    "n_domains": dm["n_domains"], "domain_plddt": dm["domain_plddt"],
+                    "sprot_target": hd["sprot_target"], "bits": hd["bits"], "evalue": hd["evalue"],
+                    "fident": hd["fident"], "qcov": hd["qcov"], "tcov": hd["tcov"],
+                    "has_sprot_ec": hd["has_sprot_ec"], "arm": "chopped",
+                })
 
     # Parse descriptive pdb100 hits (full_chain vs chopped)
     p100_full, st_p100_full = parse_pdb100_best(tsv_p100_full, known_full)
@@ -866,13 +965,14 @@ def run_full_trial(targets_path: Path) -> None:
     p100_rows = []
     for fid in sorted(t_meta.keys()):
         fi = full_info_by_fam[fid]
+        coh = t_meta[fid]["stratum"] or man_by_fam[fid]["cohort_tag"]
         hf = p100_full.get(fid)
         if hf is not None:
             p100_rows.append({
                 "fam_id": fid,
                 "part": t_meta[fid]["part"],
-                "stratum": t_meta[fid]["stratum"],
-                "cohort_tag": man_by_fam[fid]["cohort_tag"],
+                "cohort": coh,
+                "domain_idx": 0,
                 "domain_id": None,
                 "domain_start": 1,
                 "domain_end": fi["nres"],
@@ -893,8 +993,8 @@ def run_full_trial(targets_path: Path) -> None:
                 p100_rows.append({
                     "fam_id": fid,
                     "part": t_meta[fid]["part"],
-                    "stratum": t_meta[fid]["stratum"],
-                    "cohort_tag": man_by_fam[fid]["cohort_tag"],
+                    "cohort": coh,
+                    "domain_idx": dm["domain_idx"],
                     "domain_id": did,
                     "domain_start": dm["domain_start"],
                     "domain_end": dm["domain_end"],
@@ -909,34 +1009,77 @@ def run_full_trial(targets_path: Path) -> None:
                     "arm": "chopped",
                 })
 
-    # Compute descriptive dark pdb100 recovery stats (NO accuracy claims!)
-    p100_summary = {}
-    for thresh_name, fn in [("e1e3_any", lambda r: r["evalue"] <= 1e-3), ("e1e5_bits50", lambda r: r["evalue"] <= 1e-5 and r["bits"] >= 50.0), ("bits80", lambda r: r["evalue"] <= 1e-3 and r["bits"] >= 80.0)]:
-        by_part_s = {}
-        for part in sorted(by_part.keys()):
-            f_full = {r["fam_id"] for r in p100_rows if r["part"] == part and r["arm"] == "full_chain" and fn(r)}
-            f_chop = {r["fam_id"] for r in p100_rows if r["part"] == part and r["arm"] == "chopped" and fn(r)}
-            by_part_s[part] = {
-                "n_fams_full_chain": len(f_full),
-                "n_fams_chopped": len(f_chop),
-                "n_fams_gained_by_chopping": len(f_chop - f_full),
-                "n_fams_lost_by_chopping": len(f_full - f_chop),
-                "n_fams_union": len(f_full | f_chop),
-            }
-        p100_summary[thresh_name] = by_part_s
+    # Compute descriptive recovery stats by cohort for BOTH Swiss-Prot & pdb100 (NO accuracy claims!)
+    def summarize_hit_recovery(rows_list: list[dict]) -> dict:
+        out_s = {}
+        for thresh_name, fn in [
+            ("e1e3_any", lambda r: r["evalue"] <= 1e-3),
+            ("e1e5_bits50", lambda r: r["evalue"] <= 1e-5 and r["bits"] >= 50.0),
+            ("bits80", lambda r: r["evalue"] <= 1e-3 and r["bits"] >= 80.0),
+            ("bits140", lambda r: r["evalue"] <= 1e-3 and r["bits"] >= 140.0),
+        ]:
+            by_coh_s = {}
+            for coh in sorted(by_cohort.keys()):
+                f_full = {r["fam_id"] for r in rows_list if r["cohort"] == coh and r["arm"] == "full_chain" and fn(r)}
+                f_chop = {r["fam_id"] for r in rows_list if r["cohort"] == coh and r["arm"] == "chopped" and fn(r)}
+                by_coh_s[coh] = {
+                    "n_fams_full_chain": len(f_full),
+                    "n_fams_chopped": len(f_chop),
+                    "n_fams_gained_by_chopping": len(f_chop - f_full),
+                    "n_fams_lost_by_chopping": len(f_full - f_chop),
+                    "n_fams_union": len(f_full | f_chop),
+                }
+            out_s[thresh_name] = by_coh_s
+        return out_s
 
-    # Unique families firing EC calls per arm & assertion_type & part
+    sprot_raw_summary = summarize_hit_recovery(sp_best_rows)
+    p100_summary = summarize_hit_recovery(p100_rows)
+
+    # Merizo domain-count distribution split by cohort
+    merizo_by_cohort = {}
+    for coh, fids in sorted(by_cohort.items()):
+        c_dist = Counter(full_info_by_fam[fid]["n_domains"] for fid in fids)
+        ge2 = sum(v for k, v in c_dist.items() if k >= 2)
+        merizo_by_cohort[coh] = {
+            "n_targets": len(fids),
+            "n_0_domains": c_dist.get(0, 0),
+            "n_1_domain": c_dist.get(1, 0),
+            "n_2_domains": c_dist.get(2, 0),
+            "n_3_domains": c_dist.get(3, 0),
+            "n_ge4_domains": sum(v for k, v in c_dist.items() if k >= 4),
+            "n_ge2_domains": ge2,
+            "frac_ge2_domains": round(ge2 / max(1, len(fids)), 4),
+        }
+
+    # Detailed EC call delta by cohort: gained, lost, same, changed, multi-domain extra class
     ec_fams_summary = {}
     for at in ("CHEMISTRY_CLASS_FOLD", "EXACT_ACTIVITY_FOLD_ONLY"):
         ec_fams_summary[at] = {}
-        for part in sorted(by_part.keys()):
-            ff = {r["fam_id"] for r in ec_rows if r["assertion_type"] == at and r["arm"] == "full_chain" and t_meta[r["fam_id"]]["part"] == part}
-            fc = {r["fam_id"] for r in ec_rows if r["assertion_type"] == at and r["arm"] == "chopped" and t_meta[r["fam_id"]]["part"] == part}
-            ec_fams_summary[at][part] = {
+        for coh in sorted(by_cohort.keys()):
+            full_map: dict[str, str] = {}
+            chop_map: dict[str, set[str]] = defaultdict(set)
+            for r in ec_rows:
+                if r["assertion_type"] != at or r["cohort"] != coh:
+                    continue
+                if r["arm"] == "full_chain":
+                    full_map[r["fam_id"]] = r["statement"]
+                elif r["arm"] == "chopped":
+                    chop_map[r["fam_id"]].add(r["statement"])
+            ff = set(full_map.keys())
+            fc = set(chop_map.keys())
+            both = ff & fc
+            same = {f for f in both if full_map[f] in chop_map[f]}
+            changed = both - same
+            extra_distinct = {f for f in same if len(chop_map[f]) >= 2}
+            ec_fams_summary[at][coh] = {
                 "full_chain_fams": len(ff),
                 "chopped_fams": len(fc),
                 "gained_fams": len(fc - ff),
                 "lost_fams": len(ff - fc),
+                "both_fams": len(both),
+                "same_statement_fams": len(same),
+                "changed_statement_fams": len(changed),
+                "same_plus_extra_domain_ec_fams": len(extra_distinct),
                 "union_fams": len(ff | fc),
             }
 
@@ -944,10 +1087,12 @@ def run_full_trial(targets_path: Path) -> None:
     print("=== [6/6] Writing parquets, audit JSON, and cleaning intermediates ===", flush=True)
     ec_pq = OUT_DIR / "b3_domain_chop_ec_calls.parquet"
     dom_pq = OUT_DIR / "b3_merizo_domains.parquet"
+    sp_pq = OUT_DIR / "b3_sprot_best_hits.parquet"
     p100_pq = OUT_DIR / "b3_pdb100_hits.parquet"
 
     pq.write_table(pa.Table.from_pylist(ec_rows), ec_pq, compression="zstd")
     pq.write_table(pa.Table.from_pylist(merizo_summary), dom_pq, compression="zstd")
+    pq.write_table(pa.Table.from_pylist(sp_best_rows), sp_pq, compression="zstd")
     pq.write_table(pa.Table.from_pylist(p100_rows), p100_pq, compression="zstd")
 
     shutil.rmtree(job_tmp, ignore_errors=True)
@@ -967,7 +1112,7 @@ def run_full_trial(targets_path: Path) -> None:
             "pdb100_full": st_p100_full,
             "pdb100_chopped": st_p100_dom,
         },
-        "targets_by_part": {k: len(v) for k, v in sorted(by_part.items())},
+        "targets_by_cohort": {k: len(v) for k, v in sorted(by_cohort.items())},
         "timings_seconds_192c": {
             "extract_pdbs": t_extract,
             "merizo_segmentation": t_merizo,
@@ -977,8 +1122,13 @@ def run_full_trial(targets_path: Path) -> None:
             "foldseek_pdb100_chopped": t_fs_p100_dom,
         },
         "measured_cost_per_10k_node_hr": {
+            "extract_pdbs": round((t_extract * scale_10k) / 3600.0, 4),
             "merizo_only": round((t_merizo * scale_10k) / 3600.0, 4),
+            "foldseek_sprot_full": round((t_fs_sp_full * scale_10k) / 3600.0, 4),
+            "foldseek_sprot_chopped": round((t_fs_sp_dom * scale_10k) / 3600.0, 4),
             "foldseek_sprot_both_arms": round(((t_fs_sp_full + t_fs_sp_dom) * scale_10k) / 3600.0, 4),
+            "foldseek_pdb100_full": round((t_fs_p100_full * scale_10k) / 3600.0, 4),
+            "foldseek_pdb100_chopped": round((t_fs_p100_dom * scale_10k) / 3600.0, 4),
             "foldseek_pdb100_both_arms": round(((t_fs_p100_full + t_fs_p100_dom) * scale_10k) / 3600.0, 4),
             "total_all_stages": round(((time.time() - t_all) * scale_10k) / 3600.0, 4),
         },
@@ -989,13 +1139,15 @@ def run_full_trial(targets_path: Path) -> None:
             "frac_ge2_domains": round(n_ge2dom / max(1, n_tgt), 4),
             "total_domain_pdbs": n_dom_pdbs,
             "n_errors": n_err,
+            "by_cohort": merizo_by_cohort,
         },
         "ec_call_row_counts": {f"{k[0]}|{k[1]}|{k[2]}": v for k, v in sorted(ec_counts.items())},
         "ec_unique_fams_full_vs_chopped": ec_fams_summary,
+        "sprot_descriptive_recovery": sprot_raw_summary,
         "pdb100_descriptive_recovery": p100_summary,
         "outputs": {
             p.name: {"path": str(p), "bytes": p.stat().st_size, "row_count": pq.read_metadata(p).num_rows, "sha256": sha256_file(p)}
-            for p in [ec_pq, dom_pq, p100_pq]
+            for p in [ec_pq, dom_pq, sp_pq, p100_pq]
         },
     }
     (OUT_DIR / "b3_domain_chop_audit.json").write_text(json.dumps(audit, indent=2) + "\n")
