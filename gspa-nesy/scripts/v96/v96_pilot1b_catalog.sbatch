@@ -1,14 +1,14 @@
 #!/bin/bash
-#SBATCH --job-name=v96_p1b_cat
+#SBATCH --job-name=v96_p1b_stage
 #SBATCH --account=k10018
 #SBATCH --partition=workq
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=192
-#SBATCH --time=01:30:00
+#SBATCH --time=00:45:00
 #SBATCH --exclude=nid00022
-#SBATCH --output=/scratch/project/k10018/gspa-v3/gspa-v9.6/logs/v96_p1b_cat_%j.out
-#SBATCH --error=/scratch/project/k10018/gspa-v3/gspa-v9.6/logs/v96_p1b_cat_%j.err
+#SBATCH --output=/scratch/project/k10018/gspa-v3/gspa-v9.6/logs/v96_p1b_%j.out
+#SBATCH --error=/scratch/project/k10018/gspa-v3/gspa-v9.6/logs/v96_p1b_%j.err
 
 [ -n "${EQ_ENVS_MOUNTED:-}" ] || exec /project/k10018/sw/sqsh/with-sqsh bash "$0" "$@"
 set -euo pipefail
@@ -16,9 +16,9 @@ set -euo pipefail
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
-export TMPDIR=/scratch/project/k10018/gspa-v3/gspa-v9.6/work/pilot1_riboswitch/_tmp_env_p1b
+export TMPDIR="/scratch/project/k10018/gspa-v3/gspa-v9.6/work/pilot1_riboswitch/_tmp_env_${SLURM_JOB_ID}"
 mkdir -p "$TMPDIR"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 /project/k10018/sw/envs/eq-biodt-revision/bin/python -u \
-    /scratch/project/k10018/gspa-v3/gspa-v9.6/scripts/v96_pilot1b_catalog_2722.py
+    /scratch/project/k10018/gspa-v3/gspa-v9.6/scripts/v96_pilot1b_catalog_2722.py "$@"
