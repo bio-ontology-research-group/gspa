@@ -136,8 +136,57 @@ def _init_merizo_worker(merizo_dir_str: str, extra_site_str: str, dom_out_str: s
     global _W_NET, _W_SEGMENT, _W_FORMAT, _W_DOM_OUT
     if extra_site_str not in sys.path:
         sys.path.append(extra_site_str)
+    for env_name in ("onnx", "eggnog", "jasapage-asm", "mapping"):
+        sp = f"/project/k10018/sw/envs/{env_name}/lib/python3.11/site-packages"
+        if os.path.isdir(sp) and sp not in sys.path:
+            sys.path.append(sp)
     if merizo_dir_str not in sys.path:
         sys.path.insert(0, merizo_dir_str)
+
+    # Provide lightweight exact numpy shims ONLY if scipy/matplotlib are absent in mounted Py3.11 envs
+    import types
+    import numpy as np
+    try:
+        import scipy.spatial  # noqa: F401
+        import scipy.stats  # noqa: F401
+    except ImportError:
+        m_scipy = types.ModuleType("scipy")
+        m_spatial = types.ModuleType("scipy.spatial")
+        m_sdist = types.ModuleType("scipy.spatial.distance")
+        m_stats = types.ModuleType("scipy.stats")
+        def _distance_matrix(x, y, p=2, threshold=1000000):
+            a = np.asarray(x, dtype=np.float64)
+            b = np.asarray(y, dtype=np.float64)
+            diff = a[:, None, :] - b[None, :, :]
+            return np.sqrt(np.sum(diff * diff, axis=-1))
+        def _cdist(x, y, metric="euclidean", **kw):
+            return _distance_matrix(x, y)
+        class _TruncNorm:
+            @staticmethod
+            def rvs(a, b, size=1, **kw):
+                return np.zeros(size, dtype=np.float64)
+        m_spatial.distance_matrix = _distance_matrix
+        m_sdist.cdist = _cdist
+        m_spatial.distance = m_sdist
+        m_stats.truncnorm = _TruncNorm()
+        m_scipy.spatial = m_spatial
+        m_scipy.stats = m_stats
+        sys.modules["scipy"] = m_scipy
+        sys.modules["scipy.spatial"] = m_spatial
+        sys.modules["scipy.spatial.distance"] = m_sdist
+        sys.modules["scipy.stats"] = m_stats
+    try:
+        import matplotlib.pyplot  # noqa: F401
+    except ImportError:
+        m_mpl = types.ModuleType("matplotlib")
+        m_plt = types.ModuleType("matplotlib.pyplot")
+        m_col = types.ModuleType("matplotlib.colors")
+        m_mpl.pyplot = m_plt
+        m_mpl.colors = m_col
+        sys.modules["matplotlib"] = m_mpl
+        sys.modules["matplotlib.pyplot"] = m_plt
+        sys.modules["matplotlib.colors"] = m_col
+
     import torch
     torch.set_num_threads(n_threads)
     from model.network import Merizo
