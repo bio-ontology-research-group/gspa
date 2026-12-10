@@ -9,7 +9,7 @@ Runs on Shaheen dtn (rw /project mount, ZERO scratch intermediates!):
   - Layer B-2 (v96_layerB_exact_ec4_fold_only.parquet): frozen Step 4E-1 (746,555 rows, NO probability column)
     + display_tier, default_display (190,394 reviewed <15% no-nb hidden as EXCLUDED_REVIEWED_LT15_NO_NB),
     supplier_evidence_class.
-  - Layer B-3 (v96_layerB_systems_operon.parquet): frozen Step C3 (181,539 rows, 158,753 fams; 40,701 Core
+  - Layer B-3 (v96_layerB_systems_operon.parquet): frozen Step C3 (181,539 rows, 158,752 fams; 40,701 Core
     HAS_OWN_PROFILE_HIT fams >=0.70 shown by default; ALL NO_OWN_PROFILE_HIT, RAK-PR, & REDACTED_EVAL_SET hidden).
   - Layer B-4 (v96_layerB_riboswitch_207k.parquet): frozen Step C1 filtered to arm=='real' ONLY (283,105 rows;
     controls excluded; binding C1 INCONCLUSIVE verdict -> NO tier labels, display_label='element nearby, unverified',
@@ -91,7 +91,7 @@ def load_antifam_set() -> set[str]:
 
 
 def collect_sacct_accounting() -> dict:
-    """Query live Slurm sacct for all v96_* jobs since 2026-12-09."""
+    """Query live Slurm sacct for all v96_* jobs since 2026-12-09 with exact 4-bucket classification."""
     cmd = [
         "sacct", "-S", "2026-12-09",
         "--format=JobID,JobName%32,Partition,State,ElapsedRaw,AllocCPUS,NNodes,ExitCode",
@@ -99,10 +99,11 @@ def collect_sacct_accounting() -> dict:
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     jobs = []
-    by_stage = {
-        "stage_a": {"workq_sec": 0, "dtn_sec": 0, "n_jobs": 0, "n_failed_or_cancelled": 0},
-        "stage_b": {"workq_sec": 0, "dtn_sec": 0, "n_jobs": 0, "n_failed_or_cancelled": 0},
-        "stage_c": {"workq_sec": 0, "dtn_sec": 0, "n_jobs": 0, "n_failed_or_cancelled": 0},
+    by_bucket = {
+        "stage_a_implementer": {"workq_sec": 0, "dtn_sec": 0, "n_jobs": 0, "n_failed_or_cancelled": 0},
+        "stage_b_implementer": {"workq_sec": 0, "dtn_sec": 0, "n_jobs": 0, "n_failed_or_cancelled": 0},
+        "stage_c_implementer": {"workq_sec": 0, "dtn_sec": 0, "n_jobs": 0, "n_failed_or_cancelled": 0},
+        "scorer_sealed_keys": {"workq_sec": 0, "dtn_sec": 0, "n_jobs": 0, "n_failed_or_cancelled": 0},
     }
     for ln in proc.stdout.splitlines():
         if not ln.strip():
@@ -111,7 +112,6 @@ def collect_sacct_accounting() -> dict:
         if len(ps) < 8:
             continue
         jid, jname, part, state, elap_s, cpus, nnodes, exitc = ps[:8]
-        # Skip sub-steps (.batch, .extern, .0)
         if "." in jid:
             continue
         if not jname.startswith("v96_"):
@@ -120,42 +120,46 @@ def collect_sacct_accounting() -> dict:
             elap = int(elap_s)
         except ValueError:
             elap = 0
-        # Classify stage by JobName prefix
-        if any(jname.startswith(p) for p in ("v96_c1_", "v96_c2_", "v96_c3", "v96_c4_", "v96_c5_")):
-            st = "stage_c"
-        elif any(jname.startswith(p) for p in ("v96_b", "v96_4e2", "v96_s16", "v96_sb_", "v96_clean")):
-            st = "stage_b"
+        if jname.startswith("v96_sealed_"):
+            bk = "scorer_sealed_keys"
+        elif any(jname.startswith(p) for p in ("v96_c1_", "v96_c2_", "v96_c3", "v96_c4_", "v96_c5_")):
+            bk = "stage_c_implementer"
+        elif any(jname.startswith(p) for p in ("v96_b", "v96_4e", "v96_s16", "v96_sb_", "v96_clean")):
+            bk = "stage_b_implementer"
         else:
-            st = "stage_a"
+            bk = "stage_a_implementer"
         jobs.append({
             "job_id": jid, "job_name": jname, "partition": part,
-            "state": state, "elapsed_sec": elap, "exit_code": exitc, "stage": st,
+            "state": state, "elapsed_sec": elap, "exit_code": exitc, "bucket": bk,
         })
-        by_stage[st]["n_jobs"] += 1
+        by_bucket[bk]["n_jobs"] += 1
         if part == "dtn":
-            by_stage[st]["dtn_sec"] += elap
+            by_bucket[bk]["dtn_sec"] += elap
         else:
-            by_stage[st]["workq_sec"] += elap
+            by_bucket[bk]["workq_sec"] += elap
         if not state.startswith("COMPLETED") and not state.startswith("RUNNING"):
-            by_stage[st]["n_failed_or_cancelled"] += 1
+            by_bucket[bk]["n_failed_or_cancelled"] += 1
 
-    for st, d in by_stage.items():
+    for bk, d in by_bucket.items():
         d["workq_node_hours"] = round(d["workq_sec"] / 3600.0, 4)
         d["dtn_hours"] = round(d["dtn_sec"] / 3600.0, 4)
 
-    tot_workq_sec = sum(d["workq_sec"] for d in by_stage.values())
-    tot_dtn_sec = sum(d["dtn_sec"] for d in by_stage.values())
+    tot_workq_sec = sum(d["workq_sec"] for d in by_bucket.values())
+    tot_dtn_sec = sum(d["dtn_sec"] for d in by_bucket.values())
     return {
         "collected_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "source": "live sacct -S 2026-12-09 (all v96_* jobs, incl. failed/cancelled)",
-        "by_stage": by_stage,
+        "snapshot_inside_slurm_job_id": os.environ.get("SLURM_JOB_ID", ""),
+        "source": "live sacct -S 2026-12-09 (all v96_* jobs, incl. failed/cancelled, scorer's 6 v96_sealed_* jobs, and the running finalize_all job at snapshot time)",
+        "includes_scorer_six_sealed_key_jobs": True,
+        "by_stage": by_bucket,
         "total_workq_seconds": tot_workq_sec,
         "total_workq_node_hours": round(tot_workq_sec / 3600.0, 4),
         "total_dtn_seconds": tot_dtn_sec,
         "total_dtn_hours": round(tot_dtn_sec / 3600.0, 4),
         "total_orix_gpu_hours": 0.0,
         "n_total_jobs": len(jobs),
-        "stage_c_jobs": [j for j in jobs if j["stage"] == "stage_c"],
+        "scorer_sealed_jobs": [j for j in jobs if j["bucket"] == "scorer_sealed_keys"],
+        "stage_c_jobs": [j for j in jobs if j["bucket"] == "stage_c_implementer"],
     }
 
 
@@ -196,16 +200,16 @@ def verify_archived_older_releases() -> dict:
     }
 
 
-def audit_and_pack_scratch() -> dict:
+def audit_and_pack_scratch(running_job_id: str = "") -> dict:
     """Pack remaining finished Stage C loose logs & audit implementer scratch (NEVER touching eval/ or eval_sealed/!)."""
     LOGS_DST_DIR.mkdir(parents=True, exist_ok=True)
-    # Pack finished Stage C misc logs (c2, c1_frz, c3_frz, c4_frz) excluding running c5 job!
+    # Pack ALL finished v96_* loose logs EXCEPT this currently running job's stdout/stderr!
     misc_logs = sorted(
         p for p in LOGS_SRC.glob("v96_*")
-        if p.is_file() and not p.name.startswith("v96_c5_")
+        if p.is_file() and (not running_job_id or f"_{running_job_id}." not in p.name)
     )
     packed_misc = []
-    misc_tar = LOGS_DST_DIR / "logs_v96_stage_c_misc.tar.gz"
+    misc_tar = LOGS_DST_DIR / ("logs_v96_stage_c_finalize.tar.gz" if running_job_id else "logs_v96_stage_c_misc.tar.gz")
     if misc_logs:
         with tarfile.open(misc_tar, "w:gz") as tf:
             for lf in misc_logs:
@@ -291,8 +295,63 @@ def finalize_manifest() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--finalize-manifest", action="store_true")
+    ap.add_argument("--finalize-all", default="", help="Path to updated GSPA_v96_RELEASE_NOTES.md: verifies all 5 parquets unchanged, replaces RELEASE_NOTES.md, refreshes compute & scratch audits, and writes MANIFEST.sha256.")
     ap.add_argument("--put-notes", default="")
     args = ap.parse_args()
+
+    if args.finalize_all:
+        # Verify all 5 reviewed release parquets are 100% bit-for-bit unchanged!
+        expected_parquets = {
+            "v96_layerB_chemistry_class_ec3.parquet": "6110854b431c60f0d78d3973f422fd22dcbdd65fa34ab97d079d5b4015e20295",
+            "v96_layerB_exact_ec4_fold_only.parquet": "dd9c1d0b8a73c26d0f54824b704f78270b82de42e438c0ad8e91c79edab67b69",
+            "v96_layerB_systems_operon.parquet": "f366b03876075bd76d2246452b76b10ab8ff0f3e490af61bc8388122cee48529",
+            "v96_layerB_riboswitch_207k.parquet": "288849525de714ae3f478419916813692c802f0b9327bbb793b0f558e06e4ebd",
+            "v96_layerB_summary_by_family.parquet": "7bf4b10265e5bb2c6cd3fe86cf8ccbde6aa0b04b0e46e1e5534f0d6ff32ea92a",
+        }
+        for fn, exp_sha in expected_parquets.items():
+            got = sha256_file(REL_DIR / fn)
+            assert got == exp_sha, f"Release parquet changed unexpectedly: {fn}: {got} != {exp_sha}"
+
+        # 1. Replace RELEASE_NOTES.md
+        src = Path(args.finalize_all)
+        assert src.exists()
+        dst_notes = REL_DIR / "RELEASE_NOTES.md"
+        shutil.copy2(src, dst_notes)
+        notes_sha = sha256_file(dst_notes)
+        assert notes_sha == sha256_file(src)
+
+        # 2. Refresh v96_compute_accounting.json (fixed 4-bucket split incl. scorer's 6 jobs)
+        compute_acc = collect_sacct_accounting()
+        (REL_DIR / "v96_compute_accounting.json").write_text(json.dumps(compute_acc, indent=2) + "\n")
+
+        # 3. Refresh v96_scratch_cleanup_audit.json (pack remaining finished c5 logs)
+        running_jid = os.environ.get("SLURM_JOB_ID", "")
+        scratch_aud = audit_and_pack_scratch(running_job_id=running_jid)
+        (REL_DIR / "v96_scratch_cleanup_audit.json").write_text(json.dumps(scratch_aud, indent=2) + "\n")
+
+        # 4. Write final MANIFEST.sha256 over all release files + archive sidecars
+        finalize_manifest()
+
+        # Print exact final summary for GSPA_v96_STAGE_C_REPORT.md
+        print(json.dumps({
+            "status": "FINALIZED_WITH_MANIFEST",
+            "release_notes_bytes": dst_notes.stat().st_size,
+            "release_notes_sha256": notes_sha,
+            "manifest_sha256": sha256_file(REL_DIR / "MANIFEST.sha256"),
+            "compute_summary": {
+                "n_total_jobs": compute_acc["n_total_jobs"],
+                "total_workq_node_hours": compute_acc["total_workq_node_hours"],
+                "total_dtn_hours": compute_acc["total_dtn_hours"],
+                "by_stage": compute_acc["by_stage"],
+            },
+            "scratch_summary": scratch_aud["implementer_scratch_remaining"],
+            "packed_finalize_logs": scratch_aud["packed_misc_logs_archive"],
+            "all_release_files_sha256": {
+                p.name: {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
+                for p in sorted(REL_DIR.iterdir()) if p.is_file()
+            },
+        }, indent=2), flush=True)
+        return
 
     if args.put_notes:
         src = Path(args.put_notes)

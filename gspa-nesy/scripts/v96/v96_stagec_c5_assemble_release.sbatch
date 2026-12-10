@@ -15,6 +15,8 @@ MODE="${2:-build}"
 PY_PA="/project/k10018/sw/envs/eq-biodt-revision/bin/python"
 if [ "$MODE" = "manifest" ]; then
     "$PY_PA" -u "${SCRIPT_DIR}/v96_stagec_c5_assemble_release.py" --finalize-manifest
+elif [ "$MODE" = "finalize_all" ]; then
+    "$PY_PA" -u "${SCRIPT_DIR}/v96_stagec_c5_assemble_release.py" --finalize-all "${SCRIPT_DIR}/GSPA_v96_RELEASE_NOTES.md"
 elif [ "$MODE" = "notes" ]; then
     "$PY_PA" -u "${SCRIPT_DIR}/v96_stagec_c5_assemble_release.py" --put-notes "${SCRIPT_DIR}/GSPA_v96_RELEASE_NOTES.md"
 else
