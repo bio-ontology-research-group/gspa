@@ -583,6 +583,7 @@ def score_sprot_ec3_frozen_pilot2(
                         cur[4] = qcov; cur[5] = tcov; cur[6] = fident
 
     stats["matched_qids"] = len(matched_set)
+    assert stats["raw_rows"] > 0, f"Empty Foldseek TSV (possible exec failure): {tsv_path}"
     assert stats["unmatched_qids"] == 0, f"Foldseek unmatched query IDs in {tsv_path}: {stats}"
 
     out: dict[str, dict] = {}

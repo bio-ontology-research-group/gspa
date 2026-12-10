@@ -27,11 +27,13 @@ export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
-# All temporary PDBs, Merizo bundle unpack, and Foldseek intermediates stay in node-local RAM (/dev/shm)
-# -> ZERO small-file Lustre I/O on /scratch, auto-cleaned on exit!
+# PDBs and Merizo bundle unpack stay in node-local RAM (/dev/shm -> ZERO small-file Lustre I/O!),
+# while Foldseek tmp_fs uses exec-enabled scratch (deleted immediately after each search & on trap)
+# because /dev/shm is mounted noexec on Shaheen compute nodes.
 WORK_TMP="/dev/shm/v96_c4_s${SHARD}_${SLURM_JOB_ID}"
-mkdir -p "$WORK_TMP/tools_unpack"
-trap 'rm -rf "$WORK_TMP"' EXIT
+FS_SCRATCH_BASE="/scratch/project/k10018/gspa-v3/gspa-v9.6/work/stage_c_c4_60k/_fs_tmp_s${SHARD}_${SLURM_JOB_ID}"
+mkdir -p "$WORK_TMP/tools_unpack" "$FS_SCRATCH_BASE"
+trap 'rm -rf "$WORK_TMP" "$FS_SCRATCH_BASE"' EXIT
 
 echo "=== [Shard ${SHARD}/${N_SHARDS} Phase 1/4] Extract PDBs into /dev/shm ==="
 "$PY_PA" -u "$SCRIPT" --phase extract --shard "$SHARD" --n-shards "$N_SHARDS" --work-tmp "$WORK_TMP"
@@ -65,14 +67,18 @@ run_fs() {
         --format-output query,target,fident,bits,evalue,qcov,tcov -v 1 >&2
     t1=$(date +%s.%N)
     rm -rf "$tmp_fs"
+    if [ ! -s "$out_tsv" ]; then
+        echo "ERROR: Foldseek [$label] produced empty output $out_tsv!" >&2
+        exit 1
+    fi
     elapsed=$("$PY_PA" -c "print(round(float('$t1') - float('$t0'), 2))")
     echo "  Foldseek [$label]: ${elapsed}s" >&2
     echo "$elapsed"
 }
 
-T_SF=$(run_fs "sprot_full"    "$WORK_TMP/pdbs_full" "$WORK_TMP/sprot_full.tsv" "$WORK_TMP/fs_t1")
-T_SD=$(run_fs "sprot_chopped" "$WORK_TMP/pdbs_dom"  "$WORK_TMP/sprot_dom.tsv"  "$WORK_TMP/fs_t2")
-rm -rf "$WORK_TMP/pdbs_full" "$WORK_TMP/pdbs_dom"
+T_SF=$(run_fs "sprot_full"    "$WORK_TMP/pdbs_full" "$WORK_TMP/sprot_full.tsv" "$FS_SCRATCH_BASE/fs_t1")
+T_SD=$(run_fs "sprot_chopped" "$WORK_TMP/pdbs_dom"  "$WORK_TMP/sprot_dom.tsv"  "$FS_SCRATCH_BASE/fs_t2")
+rm -rf "$WORK_TMP/pdbs_full" "$WORK_TMP/pdbs_dom" "$FS_SCRATCH_BASE"
 
 cat > "$WORK_TMP/foldseek_timings.json" <<EOF
 {
