@@ -44,6 +44,12 @@ elif [ "$MODE" = "merge" ]; then
         --diamond-mode "$DIAMOND_MODE" \
         --threads 192 \
         --sprot-faa-gz "$SPROT_FAA"
+elif [ "$MODE" = "verify_cap_eq" ]; then
+    "$PY_PA" -u "${SCRIPT_DIR}/v96_c1_sprot_search.py" \
+        --mode verify_cap_eq \
+        --diamond-bin "$DIAMOND_BIN" \
+        --diamond-mode "$DIAMOND_MODE" \
+        --threads 192
 else
     echo "Unknown MODE: $MODE" >&2
     exit 2

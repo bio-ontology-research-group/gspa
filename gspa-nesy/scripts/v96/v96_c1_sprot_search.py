@@ -189,6 +189,7 @@ def run_diamond_chunk(
     out_tsv: Path,
     threads: int,
     diamond_mode: str,
+    max_target_seqs: int = 5,
 ) -> dict[str, tuple[str, float, float, float, float]]:
     """Run DIAMOND blastp on query_faa with strict >=90% id & >=90% both-way cov; return deterministic best hit per qseqid.
 
@@ -203,7 +204,7 @@ def run_diamond_chunk(
         "--id", "90",
         "--query-cover", "90",
         "--subject-cover", "90",
-        "--max-target-seqs", "5",
+        "--max-target-seqs", str(max_target_seqs),
         "--max-hsps", "1",
         "--masking", "0",
         "--comp-based-stats", "0",
@@ -794,6 +795,129 @@ def mode_merge(args: argparse.Namespace) -> None:
     print(json.dumps(audit, indent=2), flush=True)
 
 
+def mode_verify_cap_eq(args: argparse.Namespace) -> None:
+    """Re-run eq_s0 (shard 4, ~8.64M rep90 seqs) with --max-target-seqs 50 vs frozen shard_hits_eq_s0.parquet (-k 5)."""
+    t0 = time.time()
+    tag = "eq_s0"
+    shm_dir = Path(f"/dev/shm/c1_sprot_cap50_{os.environ.get('SLURM_JOB_ID', os.getpid())}")
+    shm_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _, target_efg, _, _, _ = classify_target_fams()
+        target_efg_b = {s.encode("ascii") for s in target_efg}
+        rep2fam: dict[bytes, bytes] = {}
+        rep_extra_fams: dict[bytes, list[bytes]] = defaultdict(list)
+
+        def _add_pair(ruid_b: bytes, fid_b: bytes) -> None:
+            prev = rep2fam.get(ruid_b)
+            if prev is None:
+                rep2fam[ruid_b] = fid_b
+            elif prev != fid_b and fid_b not in rep_extra_fams[ruid_b]:
+                rep_extra_fams[ruid_b].append(fid_b)
+
+        t2_map = json.loads((WORK_DIR / "t2_resolutions_by_tag.json").read_text())
+        for ruid_s, fid_s in t2_map.get(tag, []):
+            _add_pair(ruid_s.encode("ascii"), fid_s.encode("ascii"))
+        t_p = pq.read_table(WORK_DIR / "p_pairs_target.parquet", filters=[("tag", "=", tag)], columns=["rep90_uid", "fam_id"])
+        for ruid_s, fid_s in zip(t_p["rep90_uid"].to_pylist(), t_p["fam_id"].to_pylist()):
+            _add_pair(ruid_s.encode("ascii"), fid_s.encode("ascii"))
+        del t_p
+        idx80 = load_index(IDX80)
+        off_r2f, sz_r2f = idx80[f"gspa-v8.0/work/stage3c/{tag}_rep90_to_fam.tsv.gz"]
+        proc, th = stream_gzip_from_tar(TAR80, off_r2f, sz_r2f)
+        for raw_ln in proc.stdout:
+            parts = raw_ln.split(b"\t", 2)
+            if len(parts) >= 2:
+                fid_b = parts[1].rstrip(b"\r\n")
+                if fid_b in target_efg_b:
+                    _add_pair(parts[0], fid_b)
+        proc.stdout.close()
+        proc.wait()
+        th.join()
+
+        shm_dmnd = shm_dir / "sprot.dmnd"
+        shutil.copy2(WORK_DIR / "sprot_2026_04_prok.dmnd", shm_dmnd)
+
+        off_faa, sz_faa = idx80[f"gspa-v8.0/work/stage3b/{tag}_rep90.faa.gz"]
+        proc2, th2 = stream_gzip_from_tar(TAR80, off_faa, sz_faa)
+        eq_faa = shm_dir / "eq_s0.faa"
+        n_matched = 0
+        with open(eq_faa, "wb", buffering=8 << 20) as out_fh:
+            keep = False
+            for raw_ln in proc2.stdout:
+                if raw_ln.startswith(b">"):
+                    hdr = raw_ln[1:].split(None, 1)[0]
+                    if hdr in rep2fam:
+                        keep = True
+                        n_matched += 1
+                        out_fh.write(b">" + hdr + b"\n")
+                    else:
+                        keep = False
+                elif keep:
+                    out_fh.write(raw_ln)
+        proc2.stdout.close()
+        proc2.wait()
+        th2.join()
+        assert n_matched == len(rep2fam)
+
+        td0 = time.time()
+        hits_k50 = run_diamond_chunk(
+            args.diamond_bin, shm_dmnd, eq_faa, shm_dir / "eq_k50.tsv",
+            args.threads, args.diamond_mode, max_target_seqs=50,
+        )
+        dt_d = round(time.time() - td0, 2)
+
+        # Load existing -k 5 shard_hits_eq_s0.parquet
+        t_k5 = pq.read_table(WORK_DIR / f"shard_hits_{tag}.parquet")
+        k5_by_mem: dict[str, str] = {}
+        k5_fams: set[str] = set()
+        for fid, mid, sacc in zip(
+            t_k5["fam_id"].to_pylist(), t_k5["member_id"].to_pylist(), t_k5["sprot_accession"].to_pylist()
+        ):
+            k5_by_mem[mid] = sacc
+            k5_fams.add(fid)
+
+        k50_mems = set(hits_k50.keys())
+        k5_mems = set(k5_by_mem.keys())
+        only_k50 = k50_mems - k5_mems
+        only_k5 = k5_mems - k50_mems
+        both = k50_mems & k5_mems
+        diff_top_acc = sum(1 for m in both if hits_k50[m][0] != k5_by_mem[m])
+
+        # Expand k50 to fam_ids to count any newly reached family!
+        k50_fams: set[str] = set()
+        n_rows_k50 = 0
+        for mid_s in hits_k50:
+            mid_b = mid_s.encode("ascii")
+            k50_fams.add(rep2fam[mid_b].decode("ascii"))
+            n_rows_k50 += 1
+            for ef_b in rep_extra_fams.get(mid_b, ()):
+                k50_fams.add(ef_b.decode("ascii"))
+                n_rows_k50 += 1
+
+        res = {
+            "check": "max_target_seqs_50_vs_5_on_eq_s0",
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "wall_seconds": round(time.time() - t0, 2),
+            "diamond_seconds_k50": dt_d,
+            "tag": tag,
+            "n_unique_rep90_searched": len(rep2fam),
+            "k5_rows": t_k5.num_rows,
+            "k50_rows": n_rows_k50,
+            "k5_unique_members_hit": len(k5_mems),
+            "k50_unique_members_hit": len(k50_mems),
+            "members_only_in_k50_missed_by_k5": len(only_k50),
+            "members_only_in_k5": len(only_k5),
+            "both_members_different_top_accession": diff_top_acc,
+            "k5_unique_fams_hit": len(k5_fams),
+            "k50_unique_fams_hit": len(k50_fams),
+            "fams_gained_by_k50_over_k5": len(k50_fams - k5_fams),
+        }
+        (WORK_DIR / "c1_cap_k50_check_eq_s0.json").write_text(json.dumps(res, indent=2) + "\n")
+        print(json.dumps(res, indent=2), flush=True)
+    finally:
+        shutil.rmtree(shm_dir, ignore_errors=True)
+
+
 def mode_freeze_and_clean(args: argparse.Namespace) -> None:
     """Runs on dtn AFTER checkpoint passes: copies verified files to /project/, writes FROZEN.json, packs logs, cleans scratch."""
     t0 = time.time()
@@ -812,10 +936,12 @@ def mode_freeze_and_clean(args: argparse.Namespace) -> None:
             shutil.copy2(src, dst)
         assert sha256_file(dst) == sh1
 
-    # 2. Copy hit table & audit JSON to /project/.../stage_c_predictions/c1_members_vs_sprot/
+    # 2. Copy hit table, audit JSON, & cap-check JSON (if present) to /project/.../stage_c_predictions/c1_members_vs_sprot/
     copied = {}
-    for fname in ("c1_members_vs_sprot.parquet", "c1_members_vs_sprot_audit.json"):
+    for fname in ("c1_members_vs_sprot.parquet", "c1_members_vs_sprot_audit.json", "c1_cap_k50_check_eq_s0.json"):
         src = WORK_DIR / fname
+        if fname == "c1_cap_k50_check_eq_s0.json" and not src.exists():
+            continue
         dst = PROJ_DST / fname
         assert src.exists(), f"Missing {src}"
         sh1 = sha256_file(src)
@@ -839,12 +965,20 @@ def mode_freeze_and_clean(args: argparse.Namespace) -> None:
     # 3. Write FROZEN.json
     aud = json.loads((PROJ_DST / "c1_members_vs_sprot_audit.json").read_text())
     sprot_meta = json.loads(meta_dst.read_text())
+    cap_chk_p = PROJ_DST / "c1_cap_k50_check_eq_s0.json"
+    cap_chk = json.loads(cap_chk_p.read_text()) if cap_chk_p.exists() else None
+    n_multi_fam_total = sum(v.get("n_multi_fam_rep90", 0) for v in aud.get("per_shard_stats", {}).values())
     frozen_doc = {
         "step": "c1_members_vs_sprot",
         "frozen_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git_commit": args.git_commit,
         "checkpoint": args.checkpoint_name,
         "checkpoint_verdict": args.checkpoint_verdict,
+        "checkpoint_changes_applied": [
+            f"1. Corrected multi-family shared rep90_uid sum across all 15 shards to {n_multi_fam_total} (earlier request omitted eq_s0's 7).",
+            "2. Ran empirical --max-target-seqs 50 vs 5 check on the full eq_s0 shard (8,635,298 rep90 seqs) and embedded results below (c1_members_vs_sprot.parquet preserved bit-for-bit identical to reviewed SHA d6a74940...).",
+            "3. Stated explicitly that the default-vs-sensitive DIAMOND check covered ONLY the 498,317 family representatives (1,097 hits), not the 405,612,034 stage3b rep90 members supplying 99.95% of rows (2,261,255 / 2,262,352).",
+        ],
         "purpose": "Label-free hit table of ALL rep90 members + representatives of all 573,991 families in c1_riboswitch_tiers.parquet (all 5 arms) searched against reviewed UniProtKB/Swiss-Prot Release 2026_04 (04-Nov-2026) Bacteria + Archaea at >=90% identity and >=90% coverage both ways, best hit per member, ZERO labels or annotation columns.",
         "sprot_release": sprot_meta["reldate_txt"],
         "sprot_prok_entries": sprot_meta["counts"]["total_prok_entries"],
@@ -853,6 +987,9 @@ def mode_freeze_and_clean(args: argparse.Namespace) -> None:
         "diamond_version": aud["diamond_version"],
         "diamond_mode": aud["diamond_mode"],
         "diamond_flags": aud["diamond_flags"],
+        "sensitivity_check_scope_note": "The default-vs-sensitive DIAMOND comparison (1,097/1,097 identical hits) covered ONLY the 498,317 family representatives, NOT the 405,612,034 stage3b rep90 members supplying 99.95% of output rows.",
+        "multi_fam_shared_rep90_total": n_multi_fam_total,
+        "max_target_seqs_50_vs_5_check_eq_s0": cap_chk,
         "search_coverage": aud["search_coverage"],
         "output_summary": aud["output"],
         "files": copied,
@@ -894,7 +1031,7 @@ def mode_freeze_and_clean(args: argparse.Namespace) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=("prep_and_reps", "shard", "merge", "freeze_and_clean"))
+    ap.add_argument("--mode", required=True, choices=("prep_and_reps", "shard", "merge", "verify_cap_eq", "freeze_and_clean"))
     ap.add_argument("--shard-idx", type=int, default=-1)
     ap.add_argument("--diamond-bin", default="/project/k10018/sw/envs/diamond-2.1.11/bin/diamond")
     ap.add_argument("--diamond-mode", default="default", choices=("fast", "default", "mid-sensitive", "sensitive"))
@@ -914,6 +1051,8 @@ def main() -> None:
         mode_shard(args)
     elif args.mode == "merge":
         mode_merge(args)
+    elif args.mode == "verify_cap_eq":
+        mode_verify_cap_eq(args)
     elif args.mode == "freeze_and_clean":
         mode_freeze_and_clean(args)
 
