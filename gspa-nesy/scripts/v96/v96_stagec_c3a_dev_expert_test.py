@@ -521,32 +521,33 @@ def main() -> None:
                     prefix_counts[qid[:1]] += 1
                     if len(sample_nonbanned_lines) < 5:
                         sample_nonbanned_lines.append(ps)
-                    # Standard diamond outfmt 6 with stitle as last col (or sseqid/stitle):
-                    # Try parsing pident/qcov/bits/stitle safely
-                    stitle = ps[-1].strip() if len(ps) >= 3 else ""
-                    # In Bakta expert DB, stitle often looks like "<acc> <desc>" or "<acc>~~~<gene>~~~<product>"
+                    # Bakta expert-protein-sequences.dmnd stitle format (verified from v81_p1_dmnd_shard.sbatch):
+                    #   FMT = "6 qseqid sseqid pident length qcovhsp scovhsp evalue bitscore stitle"
+                    #   stitle = "<acc> <src>~~~<min_id>~~~<min_qcov>~~~<min_scov>~~~<min_id2>~~~<gene>~~~<product>~~~<dbxref>"
+                    #   parts_t[6] is the actual product description (matching Bakta_Expert:<product[:20]> in dev_vocab!)
+                    stitle = ps[8].strip() if len(ps) >= 9 else (ps[-1].strip() if len(ps) >= 3 else "")
                     if "~~~" in stitle:
                         parts_t = stitle.split("~~~")
-                        title_clean = parts_t[-1].strip() if len(parts_t) >= 2 else stitle
+                        title_clean = parts_t[6].strip() if len(parts_t) >= 7 else parts_t[-1].strip()
                     elif " " in stitle and stitle.split(" ", 1)[0] == ps[1].strip():
                         title_clean = stitle.split(" ", 1)[1].strip()
                     else:
                         title_clean = stitle
                     pident = 0.0
                     qcov = 0.0
+                    scov = 0.0
                     bits = 0.0
                     try:
                         pident = float(ps[2])
-                        if len(ps) >= 12:
-                            bits = float(ps[11])
-                        if len(ps) >= 13:
-                            qcov = float(ps[12])
+                        qcov = float(ps[4])
+                        scov = float(ps[5])
+                        bits = float(ps[7])
                     except Exception:
                         pass
                     if title_clean:
                         cand = f"Bakta_Expert:{title_clean[:20]}"
                         expert_hits_by_fam[qid].add(cand)
-                        expert_hits_all_rows_by_fam[qid].append((pident, qcov, bits, cand))
+                        expert_hits_all_rows_by_fam[qid].append((pident, qcov, scov, bits, cand))
 
         # Hard assert ZERO banned families in parsed expert_hits_by_fam
         assert len(set(expert_hits_by_fam.keys()) & ban_set) == 0, "BLINDNESS VIOLATION in expert_hits_by_fam!"
@@ -775,26 +776,29 @@ COPY (
                 if s_lbls:
                     anchor_b_strict[fid] |= s_lbls
 
-        # Build Option A anchors = Option B anchors + ALL non-banned vocab-valid raw expert_*.tsv.gz hits
-        # (and check also Option A filtered to pident>=50 & qcov>=50 if new hits exist!)
-        valid_exp_fams = set()
-        # Filter to AntiFam-clean & in-vocab fams by reading which fams made it into eval/aa or simply checking via DuckDB?
-        # Even simpler: keep fams from expert_hits_by_fam that are in anchor_b_all OR in safe_raw_exp_in_vocab (via aa/eval)
-        anchor_a_all: dict[str, set[str]] = defaultdict(set)
+        # Build Option A1 (replace raw PHMM Bakta_Expert strings with parsed parts_t[6][:20] restricted to non-housekeeping expert_vocab)
+        # AND Option A2 (replace with ALL parsed parts_t[6][:20] from expert_*.tsv.gz)
+        anchor_a1_all: dict[str, set[str]] = defaultdict(set)
+        anchor_a2_all: dict[str, set[str]] = defaultdict(set)
         for fid, s in anchor_b_all.items():
-            anchor_a_all[fid] = set(s)
-        n_added_fams_optA = 0
-        n_added_lbls_optA = 0
+            # Strip broken unparsed "Bakta_Expert:<acc> ..." on P* families when replacing with parsed parts_t[6][:20]
+            base_s = {lbl for lbl in s if not (fid.startswith("P") and lbl.startswith("Bakta_Expert:"))}
+            if base_s:
+                anchor_a1_all[fid] = set(base_s)
+                anchor_a2_all[fid] = set(base_s)
+
+        n_a1_fams = 0
+        n_a2_fams = 0
         for fid, lbls in expert_hits_by_fam.items():
             if fid in ban_set:
                 continue
-            before = set(anchor_a_all.get(fid, set()))
-            new_l = lbls - before
-            if new_l:
-                if not before:
-                    n_added_fams_optA += 1
-                n_added_lbls_optA += len(new_l)
-                anchor_a_all[fid] |= new_l
+            v_lbls = lbls & expert_vocab
+            if v_lbls:
+                anchor_a1_all[fid] |= v_lbls
+                n_a1_fams += 1
+            if lbls:
+                anchor_a2_all[fid] |= lbls
+                n_a2_fams += 1
 
         # Load eval_meta, eval_edges, aa_edges
         eval_meta: dict[str, dict] = {}
@@ -824,16 +828,16 @@ COPY (
             1 for fid in dev_fams if (expert_hits_by_fam.get(fid, set()) - anchor_b_strict.get(fid, set()))
         )
 
-        # Run side-by-side 5-fold CV for Option B (baseline) vs Option A (with raw expert_*.tsv.gz)
+        # Run side-by-side 5-fold CV for Option B (baseline) vs Option A1 (parsed vocab-only) vs Option A2 (parsed all)
         res_optB = run_5fold_cv("Option_B_frozen_step4a_anchors", dev_fams, bg_fams, eval_meta, eval_edges, aa_edges, anchor_b_all, anchor_b_strict)
-        res_optA = run_5fold_cv("Option_A_plus_raw_expert_dmnd", dev_fams, bg_fams, eval_meta, eval_edges, aa_edges, anchor_a_all, anchor_b_strict)
+        res_optA1 = run_5fold_cv("Option_A1_parsed_expert_vocab_only", dev_fams, bg_fams, eval_meta, eval_edges, aa_edges, anchor_a1_all, anchor_b_strict)
+        res_optA2 = run_5fold_cv("Option_A2_parsed_expert_all", dev_fams, bg_fams, eval_meta, eval_edges, aa_edges, anchor_a2_all, anchor_b_strict)
 
         report = {
-            "step": "stage_c_step_c3a_dev_expert_test",
+            "step": "stage_c_step_c3a_dev_expert_test_v2",
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "wall_seconds": round(time.time() - t0, 2),
             "safety": safety,
-            "code_notes_from_v81_tar": code_notes,
             "raw_expert_stream_summary": {
                 "n_files": len(expert_members),
                 "raw_rows_total": raw_expert_total,
@@ -841,20 +845,32 @@ COPY (
                 "raw_rows_nonbanned": raw_expert_nonbanned,
                 "unique_nonbanned_fams": len(expert_hits_by_fam),
                 "prefix_counts_nonbanned": dict(prefix_counts),
-                "column_counts_nonbanned": dict(col_counts),
-                "sample_nonbanned_rows": sample_nonbanned_lines,
                 "vocab_matched_nonbanned_fams": n_exp_in_vocab,
                 "dev_fams_in_raw_expert": n_exp_dev_overlap,
                 "dev_fams_gaining_new_label_from_raw_expert": n_dev_gained_truth_from_raw_exp,
-                "added_anchor_fams_optA_vs_optB": n_added_fams_optA,
-                "added_anchor_labels_optA_vs_optB": n_added_lbls_optA,
+                "n_a1_parsed_vocab_fams": n_a1_fams,
+                "n_a2_parsed_all_fams": n_a2_fams,
             },
             "option_B_baseline_5fold_cv": res_optB,
-            "option_A_with_raw_expert_5fold_cv": res_optA,
+            "option_A1_parsed_vocab_5fold_cv": res_optA1,
+            "option_A2_parsed_all_5fold_cv": res_optA2,
         }
-        out_json = OUT_DIR / "c3a_dev_expert_test_audit.json"
+        out_json = OUT_DIR / "c3a_dev_expert_test_v2_audit.json"
         out_json.write_text(json.dumps(report, indent=2) + "\n")
-        print(json.dumps(report, indent=2), flush=True)
+        # Print compact side-by-side summary table to stdout
+        compact = {
+            "safety": safety,
+            "raw_expert_stream_summary": report["raw_expert_stream_summary"],
+            "side_by_side_thr050": {
+                k: [c for c in v["curve"] if c["score_thr"] == 0.5][0]
+                for k, v in [("OptB", res_optB), ("OptA1_vocab", res_optA1), ("OptA2_all", res_optA2)]
+            },
+            "side_by_side_thr070": {
+                k: [c for c in v["curve"] if c["score_thr"] == 0.7][0]
+                for k, v in [("OptB", res_optB), ("OptA1_vocab", res_optA1), ("OptA2_all", res_optA2)]
+            },
+        }
+        print(json.dumps(compact, indent=2), flush=True)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
