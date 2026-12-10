@@ -18,7 +18,7 @@ MODE="$2"
 DIAMOND_MODE="${3:-default}"
 PY_PA="/project/k10018/sw/envs/eq-biodt-revision/bin/python"
 DIAMOND_BIN="/project/k10018/sw/envs/diamond-2.1.11/bin/diamond"
-SPROT_FAA="${SCRIPT_DIR}/uniprot_sprot_2026_04_prok_label_free.faa.gz"
+SPROT_FAA="/scratch/project/k10018/gspa-v3/gspa-v9.6/work/stage_c_c1_sprot/uniprot_sprot_2026_04_prok_label_free.faa.gz"
 
 export OMP_NUM_THREADS=192
 export OPENBLAS_NUM_THREADS=1
