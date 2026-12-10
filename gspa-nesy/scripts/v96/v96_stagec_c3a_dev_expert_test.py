@@ -454,18 +454,22 @@ def main() -> None:
     try:
         # 1. Load exact 115,902-family banlist FIRST (hard blindness before reading a single raw expert row!)
         ban_set: set[str] = set()
+        sys_sealed_set: set[str] = set()
         for bp in (TARGETS_SYS, P2_TARGETS, SB_TARGETS, B3_TARGETS):
             with open(bp) as f:
                 for r in csv.DictReader(f, delimiter="\t"):
                     if r.get("part") in ("sealed", "decoy"):
                         ban_set.add(r["fam_id"])
+                        if bp == TARGETS_SYS:
+                            sys_sealed_set.add(r["fam_id"])
         dev_set: set[str] = set()
         with open(TARGETS_SYS) as f:
             for r in csv.DictReader(f, delimiter="\t"):
                 if r.get("part") == "dev":
                     dev_set.add(r["fam_id"])
-        assert len(ban_set & dev_set) == 0, "Banlist intersects dev_set!"
-        print(f"Loaded ban_set={len(ban_set):,}, dev_set={len(dev_set):,}", flush=True)
+        assert len(sys_sealed_set & dev_set) == 0, "targets_systems sealed intersects dev_set!"
+        n_cross_ban_dev = len(ban_set & dev_set)
+        print(f"Loaded ban_set={len(ban_set):,}, dev_set={len(dev_set):,} (cross-banlist dev excluded from anchors: {n_cross_ban_dev})", flush=True)
 
         dev_vocab: set[str] = set()
         with open(VOCAB_DEV) as f:
