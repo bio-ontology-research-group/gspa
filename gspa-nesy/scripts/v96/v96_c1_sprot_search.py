@@ -636,18 +636,16 @@ def mode_shard(args: argparse.Namespace) -> None:
 
 
 def mode_merge(args: argparse.Namespace) -> None:
-    import duckdb
-
     t0 = time.time()
     all_fams, _efg, _p, _rk, _t2 = classify_target_fams()
 
     # Load exact valid Swiss-Prot accession set from label-free FASTA (headers only!)
     sprot_faa_gz = Path(args.sprot_faa_gz)
-    valid_sprot_accs: list[str] = []
+    valid_sprot_accs: set[str] = set()
     with gzip.open(sprot_faa_gz, "rt", encoding="ascii") as fh:
         for ln in fh:
             if ln.startswith(">"):
-                valid_sprot_accs.append(ln[1:].strip())
+                valid_sprot_accs.add(ln[1:].strip())
     print(f"=== [1/3] Loaded {len(valid_sprot_accs):,} valid UniProtKB/Swiss-Prot 2026_04 prok accessions ===", flush=True)
 
     # Verify all 16 shards exist & collect stats
@@ -665,89 +663,86 @@ def mode_merge(args: argparse.Namespace) -> None:
         shard_stats[tag] = st
         tot_rep90_searched += st["n_unique_rep90_searched"]
 
-    print("=== [2/3] Merging all 16 shard parquets via DuckDB & verifying strict invariants ===", flush=True)
-    con = duckdb.connect()
-    con.execute(f"PRAGMA threads={min(64, args.threads)}")
-    con.execute("PRAGMA memory_limit='250GB'")
-    paths_sql = "[" + ", ".join(f"'{str(p)}'" for _n, p in shard_files) + "]"
+    print("=== [2/3] Merging all 16 shard parquets via PyArrow & verifying strict invariants ===", flush=True)
+    best: dict[tuple[str, str], tuple[str, float, float, float, float]] = {}
+    n_raw_rows = 0
+    for name, p in shard_files:
+        tbl = pq.read_table(p)
+        n_raw_rows += tbl.num_rows
+        for c in tbl.column_names:
+            assert tbl[c].null_count == 0, f"Nulls found in {c} of shard {name}"
+        for fid, mid, sacc, pident, qcov, scov, bits in zip(
+            tbl["fam_id"].to_pylist(),
+            tbl["member_id"].to_pylist(),
+            tbl["sprot_accession"].to_pylist(),
+            tbl["pident"].to_pylist(),
+            tbl["qcov"].to_pylist(),
+            tbl["scov"].to_pylist(),
+            tbl["bitscore"].to_pylist(),
+        ):
+            assert fid in all_fams, f"Unknown fam_id {fid} in shard {name}"
+            assert sacc in valid_sprot_accs, f"Unknown sprot_accession {sacc} in shard {name}"
+            assert 90.0 <= pident <= 100.0, f"Invalid pident {pident}"
+            assert 90.0 <= qcov <= 100.0, f"Invalid qcov {qcov}"
+            assert 90.0 <= scov <= 100.0, f"Invalid scov {scov}"
+            key = (fid, mid)
+            prev = best.get(key)
+            if prev is None:
+                best[key] = (sacc, pident, qcov, scov, bits)
+            else:
+                p_sacc, p_pid, p_qc, p_sc, p_bits = prev
+                cur_k = (bits, pident, min(qcov, scov))
+                prv_k = (p_bits, p_pid, min(p_qc, p_sc))
+                if cur_k > prv_k or (cur_k == prv_k and sacc < p_sacc):
+                    best[key] = (sacc, pident, qcov, scov, bits)
 
-    # Register valid fam_id and valid sprot_accession Arrow tables for exact anti-join verification
-    con.register("valid_fams", pa.table({"fam_id": pa.array(sorted(all_fams), type=pa.string())}))
-    con.register("valid_accs", pa.table({"sprot_accession": pa.array(valid_sprot_accs, type=pa.string())}))
+    sorted_keys = sorted(best.keys())
+    col_fam = [k[0] for k in sorted_keys]
+    col_mem = [k[1] for k in sorted_keys]
+    col_acc = [best[k][0] for k in sorted_keys]
+    col_pid = [best[k][1] for k in sorted_keys]
+    col_qc = [best[k][2] for k in sorted_keys]
+    col_sc = [best[k][3] for k in sorted_keys]
 
-    con.execute(f"CREATE TEMP VIEW raw_hits AS SELECT * FROM read_parquet({paths_sql})")
-    n_raw_rows = con.execute("SELECT COUNT(*) FROM raw_hits").fetchone()[0]
+    out_schema = pa.schema([
+        ("fam_id", pa.string()),
+        ("member_id", pa.string()),
+        ("sprot_accession", pa.string()),
+        ("pident", pa.float32()),
+        ("qcov", pa.float32()),
+        ("scov", pa.float32()),
+    ])
+    out_tbl = pa.table({
+        "fam_id": pa.array(col_fam, type=pa.string()),
+        "member_id": pa.array(col_mem, type=pa.string()),
+        "sprot_accession": pa.array(col_acc, type=pa.string()),
+        "pident": pa.array(col_pid, type=pa.float32()),
+        "qcov": pa.array(col_qc, type=pa.float32()),
+        "scov": pa.array(col_sc, type=pa.float32()),
+    }, schema=out_schema)
 
-    # Verify zero unknown fam_ids, zero unknown sprot accessions, zero out-of-range scores, zero nulls!
-    n_bad_fam = con.execute("SELECT COUNT(*) FROM raw_hits r LEFT ANTI JOIN valid_fams v ON r.fam_id = v.fam_id").fetchone()[0]
-    n_bad_acc = con.execute("SELECT COUNT(*) FROM raw_hits r LEFT ANTI JOIN valid_accs v ON r.sprot_accession = v.sprot_accession").fetchone()[0]
-    n_bad_rng = con.execute(
-        "SELECT COUNT(*) FROM raw_hits WHERE fam_id IS NULL OR member_id IS NULL OR sprot_accession IS NULL "
-        "OR pident IS NULL OR qcov IS NULL OR scov IS NULL OR bitscore IS NULL "
-        "OR pident < 90.0 OR pident > 100.0 OR qcov < 90.0 OR qcov > 100.0 OR scov < 90.0 OR scov > 100.0"
-    ).fetchone()[0]
-    assert n_bad_fam == 0, f"Found {n_bad_fam} hits with fam_id outside c1_riboswitch_tiers!"
-    assert n_bad_acc == 0, f"Found {n_bad_acc} hits with sprot_accession outside Swiss-Prot 2026_04 prok!"
-    assert n_bad_rng == 0, f"Found {n_bad_rng} hits with nulls or out-of-range pident/qcov/scov!"
+    assert out_tbl.column_names == ["fam_id", "member_id", "sprot_accession", "pident", "qcov", "scov"]
+    for c in out_tbl.column_names:
+        assert out_tbl[c].null_count == 0, f"Nulls found in {c}"
 
-    # Deduplicate strictly on (fam_id, member_id) keeping deterministic best hit, drop bitscore, sort deterministically!
     out_pq = WORK_DIR / "c1_members_vs_sprot.parquet"
-    con.execute(f"""
-        COPY (
-            SELECT
-                fam_id::VARCHAR AS fam_id,
-                member_id::VARCHAR AS member_id,
-                sprot_accession::VARCHAR AS sprot_accession,
-                pident::FLOAT AS pident,
-                qcov::FLOAT AS qcov,
-                scov::FLOAT AS scov
-            FROM (
-                SELECT *,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY fam_id, member_id
-                        ORDER BY bitscore DESC, pident DESC, LEAST(qcov, scov) DESC, sprot_accession ASC
-                    ) AS rn
-                FROM raw_hits
-            )
-            WHERE rn = 1
-            ORDER BY fam_id ASC, member_id ASC
-        ) TO '{out_pq}' (FORMAT PARQUET, COMPRESSION ZSTD)
-    """)
-
-    # Read-back invariant check on final parquet!
-    out_schema = pq.read_schema(out_pq)
-    assert out_schema.names == ["fam_id", "member_id", "sprot_accession", "pident", "qcov", "scov"]
-    stats_row = con.execute(f"""
-        SELECT
-            COUNT(*) AS n_rows,
-            COUNT(DISTINCT (fam_id, member_id)) AS n_uniq_pairs,
-            COUNT(DISTINCT fam_id) AS n_uniq_fams,
-            COUNT(DISTINCT CASE WHEN fam_id = member_id THEN fam_id END) AS n_rep_hit_fams,
-            COUNT(DISTINCT CASE WHEN fam_id != member_id THEN fam_id END) AS n_rep90_hit_fams,
-            COUNT(DISTINCT sprot_accession) AS n_uniq_accs,
-            MIN(pident), MAX(pident), MIN(qcov), MAX(qcov), MIN(scov), MAX(scov)
-        FROM read_parquet('{out_pq}')
-    """).fetchone()
-    (
-        n_rows, n_uniq_pairs, n_uniq_fams, n_rep_hit_fams, n_rep90_hit_fams,
-        n_uniq_accs, min_pid, max_pid, min_qc, max_qc, min_sc, max_sc,
-    ) = stats_row
-    assert n_rows == n_uniq_pairs, f"Duplicate (fam_id, member_id): {n_rows} != {n_uniq_pairs}"
-    assert min_pid >= 90.0 and min_qc >= 90.0 and min_sc >= 90.0
-
-    # Label-free reach comparison vs reps-only and vs C1's 5-member table!
-    n_gained_beyond_reps = con.execute(f"""
-        SELECT COUNT(DISTINCT fam_id)
-        FROM read_parquet('{out_pq}')
-        WHERE fam_id NOT IN (SELECT DISTINCT fam_id FROM read_parquet('{out_pq}') WHERE fam_id = member_id)
-    """).fetchone()[0]
-    n_hit_in_5mem = con.execute(f"""
-        SELECT COUNT(DISTINCT h.fam_id)
-        FROM read_parquet('{out_pq}') h
-        INNER JOIN read_parquet('{SRC_C1_SEQS}') s
-            ON h.fam_id = s.fam_id AND h.member_id = s.member_id
-    """).fetchone()[0]
+    pq.write_table(out_tbl, out_pq, compression="zstd")
     out_sha = sha256_file(out_pq)
+
+    # Read-back verification
+    rb = pq.read_metadata(out_pq)
+    assert rb.num_rows == len(sorted_keys)
+
+    uniq_fams_hit = set(col_fam)
+    uniq_accs_hit = set(col_acc)
+    rep_hit_fams = {f for f, m in sorted_keys if f == m}
+    rep90_hit_fams = {f for f, m in sorted_keys if f != m}
+    n_gained_beyond_reps = len(uniq_fams_hit - rep_hit_fams)
+
+    # Label-free reach comparison vs C1's 5-member table!
+    t_c1s = pq.read_table(SRC_C1_SEQS, columns=["fam_id", "member_id"])
+    c1_5mem_pairs = set(zip(t_c1s["fam_id"].to_pylist(), t_c1s["member_id"].to_pylist()))
+    fams_hit_in_5mem = {f for f, m in sorted_keys if (f, m) in c1_5mem_pairs}
 
     print("=== [3/3] Wrote c1_members_vs_sprot.parquet & audit ===", flush=True)
     audit = {
@@ -773,25 +768,25 @@ def mode_merge(args: argparse.Namespace) -> None:
         },
         "output": {
             "filename": out_pq.name,
-            "columns": out_schema.names,
+            "columns": out_tbl.column_names,
             "contains_any_labels_or_annotations": False,
             "bytes": out_pq.stat().st_size,
-            "row_count": int(n_rows),
+            "row_count": int(out_tbl.num_rows),
             "n_raw_rows_before_dedup": int(n_raw_rows),
             "sha256": out_sha,
-            "min_pident": float(min_pid),
-            "max_pident": float(max_pid),
-            "min_qcov": float(min_qc),
-            "max_qcov": float(max_qc),
-            "min_scov": float(min_sc),
-            "max_scov": float(max_sc),
-            "n_unique_fams_with_hit": int(n_uniq_fams),
-            "n_unique_fams_with_rep_hit": int(n_rep_hit_fams),
-            "n_unique_fams_with_stage3b_rep90_hit": int(n_rep90_hit_fams),
+            "min_pident": float(min(col_pid)) if col_pid else None,
+            "max_pident": float(max(col_pid)) if col_pid else None,
+            "min_qcov": float(min(col_qc)) if col_qc else None,
+            "max_qcov": float(max(col_qc)) if col_qc else None,
+            "min_scov": float(min(col_sc)) if col_sc else None,
+            "max_scov": float(max(col_sc)) if col_sc else None,
+            "n_unique_fams_with_hit": int(len(uniq_fams_hit)),
+            "n_unique_fams_with_rep_hit": int(len(rep_hit_fams)),
+            "n_unique_fams_with_stage3b_rep90_hit": int(len(rep90_hit_fams)),
             "n_unique_fams_gained_by_stage3b_beyond_reps": int(n_gained_beyond_reps),
-            "n_unique_fams_hit_within_5member_subset": int(n_hit_in_5mem),
-            "n_unique_fams_gained_beyond_5member_subset": int(n_uniq_fams - n_hit_in_5mem),
-            "n_unique_sprot_accessions_hit": int(n_uniq_accs),
+            "n_unique_fams_hit_within_5member_subset": int(len(fams_hit_in_5mem)),
+            "n_unique_fams_gained_beyond_5member_subset": int(len(uniq_fams_hit - fams_hit_in_5mem)),
+            "n_unique_sprot_accessions_hit": int(len(uniq_accs_hit)),
         },
         "per_shard_stats": shard_stats,
     }
