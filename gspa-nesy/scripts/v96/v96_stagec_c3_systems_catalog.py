@@ -605,7 +605,7 @@ def main() -> None:
         rk_op_cols = pq.read_schema(V951_RK_OP).names
         rk_hmm_cols = pq.read_schema(V951_RK_HMM).names
         print("RAK-PR schemas:", {"operon_edges": rk_op_cols, "hmm_master": rk_hmm_cols}, flush=True)
-        rk_w_col = next((c for c in ("weight", "edge_weight", "co_count", "n_genomes", "count") if c in rk_op_cols), None)
+        rk_w_col = next((c for c in ("total_weight", "weight", "edge_weight", "co_count", "n_genomes", "count") if c in rk_op_cols), None)
         rk_w_expr = f"CAST({rk_w_col} AS DOUBLE)" if rk_w_col else "1.0::DOUBLE"
         rk_ng_col = next((c for c in ("n_genomes", "co_count", "n_cooccurring_genomes", "count") if c in rk_op_cols), None)
         rk_ng_expr = f"CAST({rk_ng_col} AS BIGINT)" if rk_ng_col else "1::BIGINT"
@@ -772,10 +772,10 @@ COPY (
 CREATE TEMP TABLE elig_core_nohit AS
 SELECT v.fam16m_idx, v.fam_id, v.n_genomes_total, o.deg, o.tot_w
 FROM vocab v
-INNER JOIN op_stats o USING (fam16m_idx)
-LEFT JOIN ban_all b USING (fam_id)
-LEFT JOIN antifam_all af USING (fam_id)
-LEFT JOIN safe_anchor_idx a USING (fam16m_idx)
+INNER JOIN op_stats o ON v.fam16m_idx = o.fam16m_idx
+LEFT JOIN ban_all b ON v.fam_id = b.fam_id
+LEFT JOIN antifam_all af ON v.fam_id = af.fam_id
+LEFT JOIN safe_anchor_idx a ON v.fam16m_idx = a.fam16m_idx
 WHERE b.fam_id IS NULL AND af.fam_id IS NULL AND a.fam16m_idx IS NULL;
 
 COPY (
@@ -827,8 +827,9 @@ COPY (
     UNION ALL SELECT 'n_core_op_nodes_total', COUNT(*)::BIGINT FROM op_stats
     UNION ALL SELECT 'n_elig_core_nohit_total', COUNT(*)::BIGINT FROM elig_core_nohit
     UNION ALL SELECT 'n_elig_core_hashit_total', COUNT(*)::BIGINT
-              FROM vocab v INNER JOIN op_stats o USING (fam16m_idx) INNER JOIN safe_anchor_idx a USING (fam16m_idx)
-              LEFT JOIN antifam_all af USING (fam_id) WHERE af.fam_id IS NULL
+              FROM vocab v INNER JOIN op_stats o ON v.fam16m_idx = o.fam16m_idx
+              INNER JOIN safe_anchor_idx a ON v.fam16m_idx = a.fam16m_idx
+              LEFT JOIN antifam_all af ON v.fam_id = af.fam_id WHERE af.fam_id IS NULL
     UNION ALL SELECT 'n_rakpr_only_op_nodes', COUNT(*)::BIGINT FROM rk_only_stats
     UNION ALL SELECT 'n_antifam_excluded_set', COUNT(*)::BIGINT FROM antifam_all
 ) TO '{p_audit}' (HEADER true, DELIMITER '\t');
