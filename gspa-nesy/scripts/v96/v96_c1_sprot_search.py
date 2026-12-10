@@ -52,10 +52,10 @@ PROJ_V96 = Path("/project/k10018/gspa-v3/gspa-v9.6")
 SCRATCH_V96 = Path("/scratch/project/k10018/gspa-v3/gspa-v9.6")
 
 SRC_C1_TIERS = PROJ_V96 / "stage_c_predictions/c1_riboswitch_tiers/c1_riboswitch_tiers.parquet"
-SRC_C1_TIERS_SHA = "52b9e92cc6b74446214975177c259b5c6fa3f6d31e59abbc36e4d293e05c137d"
+SRC_C1_TIERS_SHA = "52b9e92c0540a0576b826385ebb5f329336b264856b041da95c7e02e1fa68905"
 
 SRC_C1_SEQS = PROJ_V96 / "stage_c_predictions/c1_riboswitch_tiers/c1_riboswitch_4e2_member_seqs.parquet"
-SRC_C1_SEQS_SHA = "46b880d1486b04d0194497ef91f087d2e7c956cc67fb5bf3ab62739e2d255e0d"
+SRC_C1_SEQS_SHA = "46b880d136e9799d928217ef3d4d413c6c006410c2a44c47571f36443b52ab97"
 
 WORK_DIR = SCRATCH_V96 / "work/stage_c_c1_sprot"
 PROJ_DST = PROJ_V96 / "stage_c_predictions/c1_members_vs_sprot"
