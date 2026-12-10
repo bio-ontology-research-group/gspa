@@ -396,14 +396,33 @@ def mode_finalize(notes_src: Path) -> None:
     # Write & self-verify MANIFEST.sha256
     file_info = write_manifest()
 
-    # Pack finished v961_* logs from scratch into /project/.../logs/logs_v961_release.tar.gz (leaving running job log)
+    # Cross-check c9-v961-release Change 1 & Change 2 counts directly from raw files!
+    t_rb = pq.read_table(V961_REL / "v96_layerB_riboswitch_207k.parquet", columns=["fam_id", "display_tier"])
+    sprot_fams = set(pq.read_table(SRC_C1_SPROT_PQ, columns=["fam_id"])["fam_id"].to_pylist())
+    t1_fams = {f for f, t in zip(t_rb["fam_id"].to_pylist(), t_rb["display_tier"].to_pylist()) if t == "tier1"}
+    t2_fams = {f for f, t in zip(t_rb["fam_id"].to_pylist(), t_rb["display_tier"].to_pylist()) if t == "tier2"}
+    sh_fams = t1_fams | t2_fams
+    sprot_overlap_check = {
+        "shown_with_sprot90": len(sh_fams & sprot_fams),
+        "shown_total": len(sh_fams),
+        "tier1_with_sprot90": len(t1_fams & sprot_fams),
+        "tier1_total": len(t1_fams),
+        "tier2_with_sprot90": len(t2_fams & sprot_fams),
+        "tier2_total": len(t2_fams),
+        "shown_without_sprot90": len(sh_fams - sprot_fams),
+    }
+    assert sprot_overlap_check["shown_with_sprot90"] == 1313, f"Unexpected sprot overlap: {sprot_overlap_check}"
+    assert sprot_overlap_check["tier1_with_sprot90"] == 567
+    assert sprot_overlap_check["tier2_with_sprot90"] == 819
+
+    # Pack finished v961_* logs from scratch into a new archive (never overwrite prior logs_v961_release.tar.gz!)
     running_jid = os.environ.get("SLURM_JOB_ID", "")
     LOGS_DST.mkdir(parents=True, exist_ok=True)
     v961_logs = sorted(
         p for p in LOGS_SRC.glob("v961_*")
         if p.is_file() and (not running_jid or f"_{running_jid}." not in p.name)
     )
-    log_tar = LOGS_DST / "logs_v961_release.tar.gz"
+    log_tar = LOGS_DST / (f"logs_v961_release_{running_jid}.tar.gz" if (LOGS_DST / "logs_v961_release.tar.gz").exists() else "logs_v961_release.tar.gz")
     if v961_logs:
         with tarfile.open(log_tar, "w:gz") as tf:
             for lf in v961_logs:
@@ -419,6 +438,7 @@ def mode_finalize(notes_src: Path) -> None:
         "wall_seconds": round(time.time() - t0, 2),
         "release_dir": str(V961_REL),
         "v96_release_verified_untouched": True,
+        "sprot_overlap_check": sprot_overlap_check,
         "packed_logs": {
             "path": str(log_tar) if v961_logs else "",
             "n_files": len(v961_logs),
