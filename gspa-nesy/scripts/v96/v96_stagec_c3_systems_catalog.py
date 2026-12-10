@@ -805,7 +805,7 @@ COPY (
 
 -- RAK-PR-only own profile hit lookup (c_c3 change 1: check BOTH v951_eq_rakpr_72k_hmm_master AND v81 master tables, ban_all excluded!)
 CREATE TEMP TABLE rk_own_sys_hits AS
-SELECT DISTINCT fam_id, src FROM (
+SELECT DISTINCT t.fam_id, t.src FROM (
     SELECT CAST({rk_fam_col} AS VARCHAR) AS fam_id, 'RAKPR_HMM' AS src
     FROM read_parquet('{V951_RK_HMM}')
     WHERE LOWER(CAST(db AS VARCHAR)) LIKE '%defense%'
