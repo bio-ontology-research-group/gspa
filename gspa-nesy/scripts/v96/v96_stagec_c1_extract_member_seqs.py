@@ -228,10 +228,13 @@ def _worker_select_members_for_tag(args: tuple) -> dict:
     proc.wait()
     th.join()
 
-    # 2. Stream stage3b/{tag}_genes.parquet via SliceIO to get exact genome_id for gene_uid == rep90_uid
-    #    (and fallback min genome_id for any Tier-2 singleton just in case).
+    # 2. Stream stage3b/{tag}_genes.parquet via SliceIO:
+    #    (a) For E/F/G/P: get exact genome_id where gene_uid == rep90_uid
+    #    (b) For Tier-2: match gene_uid IN tag_t2_set so BOTH rep90_uid singletons AND non-rep gene_uids
+    #        resolve to their exact (rep90_uid, genome_id)!
     cands_by_fam: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    t2_gid: dict[str, str] = {}
+    t2_info: dict[str, tuple[str, str]] = {}  # fam_id (gene_uid) -> (rep90_uid, genome_id)
+    t2_arr = pa.array(list(tag_t2_set), type=pa.string()) if tag_t2_set else None
     n_rep_rows = 0
     with open(TAR80, "rb") as fh:
         pf = pq.ParquetFile(io.BufferedReader(SliceIO(fh, off_genes, sz_genes), buffer_size=4 << 20))
@@ -239,40 +242,38 @@ def _worker_select_members_for_tag(args: tuple) -> dict:
             tbl = pf.read_row_group(rg_idx, columns=["gene_uid", "rep90_uid", "genome_id"])
             g_col = tbl["gene_uid"]
             r_col = tbl["rep90_uid"]
-            # Fast Arrow filter: keep only rows where gene_uid == rep90_uid!
-            eq_mask = pc.equal(g_col, r_col)
-            sub = tbl.filter(eq_mask)
+            # (a) Exact rep90 rows for E/F/G/P member selection
+            sub = tbl.filter(pc.equal(g_col, r_col))
             for ruid, gid in zip(sub["rep90_uid"].to_pylist(), sub["genome_id"].to_pylist()):
                 fid = rep2fam.get(ruid)
                 if fid is not None:
                     n_rep_rows += 1
                     if fid in tag_t2_set:
-                        prev = t2_gid.get(fid)
-                        if prev is None or gid < prev:
-                            t2_gid[fid] = gid
+                        t2_info[fid] = (ruid, gid)
                     else:
                         add_top_k(cands_by_fam[fid], gid, ruid, k=6)
+            # (b) Direct gene_uid match for any Tier-2 fam_id (catches non-rep gene_uids where gene_uid != rep90_uid!)
+            if t2_arr is not None:
+                sub_t2 = tbl.filter(pc.is_in(g_col, value_set=t2_arr))
+                if sub_t2.num_rows:
+                    for guid, ruid, gid in zip(
+                        sub_t2["gene_uid"].to_pylist(),
+                        sub_t2["rep90_uid"].to_pylist(),
+                        sub_t2["genome_id"].to_pylist(),
+                    ):
+                        if guid not in t2_info:
+                            t2_info[guid] = (ruid, gid)
 
-        # Fallback check: if any Tier-2 singleton didn't have gene_uid == rep90_uid, grab min genome_id by rep90_uid
-        missing_t2 = tag_t2_set - set(t2_gid.keys())
-        if missing_t2:
-            miss_arr = pa.array(list(missing_t2), type=pa.string())
-            for rg_idx in range(pf.num_row_groups):
-                tbl = pf.read_row_group(rg_idx, columns=["rep90_uid", "genome_id"])
-                sub = tbl.filter(pc.is_in(tbl["rep90_uid"], value_set=miss_arr))
-                for ruid, gid in zip(sub["rep90_uid"].to_pylist(), sub["genome_id"].to_pylist()):
-                    prev = t2_gid.get(ruid)
-                    if prev is None or gid < prev:
-                        t2_gid[ruid] = gid
-
+    n_t2_nonrep = sum(1 for fid, (ruid, _g) in t2_info.items() if fid != ruid)
     # Finalize per-tag top-4 per family to keep IPC tiny
     top4_by_fam = {fid: finalize_top_k(lst, k=4) for fid, lst in cands_by_fam.items()}
     print(
         f"  [stage1 {tag}] rep2fam={len(rep2fam):,} (efg={n_r2f_matched:,}, p={len(tag_p_pairs):,}, t2={len(tag_t2_set):,}), "
-        f"matched_rep_rows={n_rep_rows:,}, fams_with_cands={len(top4_by_fam):,}, t2_gids={len(t2_gid):,}/{len(tag_t2_set):,} ({time.time()-t0:.1f}s)",
+        f"matched_rep_rows={n_rep_rows:,}, fams_with_cands={len(top4_by_fam):,}, "
+        f"t2_resolved={len(t2_info):,}/{len(tag_t2_set):,} (nonrep={n_t2_nonrep}) ({time.time()-t0:.1f}s)",
         flush=True,
     )
-    return {"tag": tag, "top4_by_fam": top4_by_fam, "t2_gid": t2_gid}
+    return {"tag": tag, "top4_by_fam": top4_by_fam, "t2_info": t2_info}
 
 
 def _worker_extract_rep90_faa(args: tuple) -> tuple[str, dict[str, str]]:
@@ -460,18 +461,24 @@ def main() -> None:
     del p_by_tag
 
     global_cands: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    global_t2_gid: dict[str, str] = {}
+    global_t2_info: dict[str, tuple[str, str]] = {}
     with ProcessPoolExecutor(max_workers=15) as ex:
         for res in ex.map(_worker_select_members_for_tag, tasks1):
             for fid, lst in res["top4_by_fam"].items():
                 global_cands[fid].extend(lst)
-            global_t2_gid.update(res["t2_gid"])
+            global_t2_info.update(res["t2_info"])
 
     # Merge globally to up to 4 lowest-genome_id extra members per E/F/G/P family!
     selected_extra: dict[str, list[tuple[str, str]]] = {}
     needed_ruids_by_tag: dict[str, set[str]] = defaultdict(set)
+    n_t2_nonrep_total = 0
     for tag, s in target_t2_by_tag.items():
-        needed_ruids_by_tag[tag].update(s)
+        for fid in s:
+            ruid, _gid = global_t2_info.get(fid, (fid, ""))
+            if ruid != fid:
+                n_t2_nonrep_total += 1
+            px = ruid.split("_", 1)[0]
+            needed_ruids_by_tag[PREFIX_TO_TAG.get(px, tag)].add(ruid)
     for fid, lst in global_cands.items():
         top4 = finalize_top_k(lst, k=4)
         selected_extra[fid] = top4
@@ -480,7 +487,7 @@ def main() -> None:
             needed_ruids_by_tag[PREFIX_TO_TAG[px]].add(ruid)
     del global_cands
     tot_needed_r90 = sum(len(s) for s in needed_ruids_by_tag.values())
-    print(f"  Global selection done: {len(selected_extra):,} E/F/G/P fams with extra members, {tot_needed_r90:,} unique rep90 seqs to fetch!", flush=True)
+    print(f"  Global selection done: {len(selected_extra):,} E/F/G/P fams with extra members, {tot_needed_r90:,} unique rep90 seqs to fetch (t2_nonrep_resolved={n_t2_nonrep_total})!", flush=True)
 
     # 2. Extract ALL sequences in parallel (15 stage3b rep90.faa.gz + 3 rep FASTAs = 18 parallel streams directly from tar!)
     print("=== [2/3] Streaming all rep + member sequences directly from tar archives (18 parallel workers) ===", flush=True)
@@ -532,10 +539,11 @@ def main() -> None:
             if seq:
                 rows_for_fam.append((fid, rk_gid.get(fid, ""), seq, True))
         else:
-            # Tier-2 singleton (fam_id == rep90_uid)
-            seq = r90_seqs.get(fid, "")
+            # Tier-2 singleton (resolve gene_uid -> rep90_uid & exact genome_id from stage3b)
+            ruid, gid = global_t2_info.get(fid, (fid, ""))
+            seq = r90_seqs.get(ruid, "")
             if seq:
-                rows_for_fam.append((fid, global_t2_gid.get(fid, ""), seq, True))
+                rows_for_fam.append((ruid, gid, seq, True))
 
         if not rows_for_fam:
             missing_fams.append(fid)
@@ -579,6 +587,8 @@ def main() -> None:
         "n_target_fams": len(all_fams),
         "n_covered_fams": len(all_fams) - len(missing_fams),
         "n_missing_fams": len(missing_fams),
+        "n_t2_nonrep_resolved_via_rep90": n_t2_nonrep_total,
+        "n_rakpr_R_rep_only": sum(1 for f in target_rk if f.startswith("R")),
         "n_total_sequence_rows": len(col_fam),
         "members_per_family_distribution": dict(sorted(mem_count_dist.items())),
         "selection_rule": "Representative first (is_rep=True: gspa_ref_10M.faa for E/F/G, planetary_novel_P_reps.faa.gz for P, new_entries.faa for RAKPR, stage3b rep90.faa.gz for Tier-2 singletons), followed by up to 4 additional rep90 members (is_rep=False) chosen deterministically by lowest (genome_id, rep90_uid) across all 15 planetary shards (distinct genome_ids preferred).",
