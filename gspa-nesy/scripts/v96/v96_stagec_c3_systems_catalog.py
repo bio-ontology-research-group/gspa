@@ -423,7 +423,7 @@ def _score_core_edge_shard(args: tuple[int, str, str]) -> dict:
                 "own_profile_hit_status": own_st,
                 "display_label": "likely member of a defence/resistance system, suggested type",
                 "precision_note": (
-                    "measured on Step 4A blind set (20%-prior model, not catalog posterior)"
+                    "catalog precision not measured; detection rates from the blind test only"
                     if own_st == "HAS_OWN_PROFILE_HIT"
                     else "precision not measured"
                 ),
@@ -618,6 +618,8 @@ def main() -> None:
         p_aa_edges = tmp_dir / "aa_edges.tsv"
         p_deg_pool = tmp_dir / "operon_node_pool.tsv"
         p_shuf_nohit = tmp_dir / "shuf_nohit_sample.tsv"
+        p_shuf_hashit = tmp_dir / "shuf_hashit_sample.tsv"
+        p_rk_own_hits = tmp_dir / "rakpr_own_hits.tsv"
         p_rk_edges = tmp_dir / "rakpr_cand_edges.tsv"
         p_sealed_edges = tmp_dir / "sealed_sys_edges.tsv"
         p_sealed_meta = tmp_dir / "sealed_sys_meta.tsv"
@@ -784,6 +786,39 @@ COPY (
     ORDER BY hash(fam_id || '_v96_c3_nohit_shuf_20261210')
     LIMIT {SHUF_SAMPLE_N}
 ) TO '{p_shuf_nohit}' (HEADER true, DELIMITER '\t');
+
+-- Eligible non-banned, non-AntiFam Core HAS_OWN_PROFILE_HIT families (deg >= 1) & 100k uniform sample for c_c3 change 3 shuffled control!
+CREATE TEMP TABLE elig_core_hashit AS
+SELECT v.fam16m_idx, v.fam_id, v.n_genomes_total, o.deg, o.tot_w
+FROM vocab v
+INNER JOIN op_stats o ON v.fam16m_idx = o.fam16m_idx
+INNER JOIN safe_anchor_idx a ON v.fam16m_idx = a.fam16m_idx
+LEFT JOIN antifam_all af ON v.fam_id = af.fam_id
+WHERE af.fam_id IS NULL;
+
+COPY (
+    SELECT fam_id, n_genomes_total, deg, tot_w
+    FROM elig_core_hashit
+    ORDER BY hash(fam_id || '_v96_c3_hashit_shuf_20261210')
+    LIMIT 100000
+) TO '{p_shuf_hashit}' (HEADER true, DELIMITER '\t');
+
+-- RAK-PR-only own profile hit lookup (c_c3 change 1: check BOTH v951_eq_rakpr_72k_hmm_master AND v81 master tables, ban_all excluded!)
+CREATE TEMP TABLE rk_own_sys_hits AS
+SELECT DISTINCT fam_id, src FROM (
+    SELECT CAST({rk_fam_col} AS VARCHAR) AS fam_id, 'RAKPR_HMM' AS src
+    FROM read_parquet('{V951_RK_HMM}')
+    WHERE LOWER(CAST(db AS VARCHAR)) LIKE '%defense%'
+       OR LOWER(CAST(db AS VARCHAR)) LIKE '%padloc%'
+       OR LOWER(CAST(db AS VARCHAR)) LIKE '%amr%'
+    UNION ALL
+    SELECT r.fam_id, 'V81_MASTER' AS src
+    FROM raw_sys_hits r
+) t
+LEFT JOIN ban_all b ON t.fam_id = b.fam_id
+WHERE b.fam_id IS NULL;
+
+COPY (SELECT fam_id, src FROM rk_own_sys_hits) TO '{p_rk_own_hits}' (HEADER true, DELIMITER '\t');
 
 -- RAK-PR-only families (R*/rk* NOT in Core vocab, non-AntiFam) in v951_eq_rakpr_operon_edges.parquet
 CREATE TEMP TABLE rk_sym AS
@@ -957,9 +992,16 @@ COPY (
         print(f"  Core 16.7M scored: {tot_core_cand_fams:,} fams w/ anchor nb -> {tot_core_called_fams:,} called (>=0.50), {tot_core_rows:,} rows ({time.time()-t0:.1f}s)", flush=True)
 
         # Score RAK-PR-only families (R*/rk*) cleanly on main process (small: <=72k)
+        # Apply c_c3 change 1: resolve own system profile hit from BOTH v951_eq_rakpr_72k_hmm_master AND v81 master tables!
+        rk_own_by_src: dict[str, set[str]] = defaultdict(set)
+        with open(p_rk_own_hits) as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                rk_own_by_src[r["fam_id"]].add(r["src"])
+
         rk_rows = []
         rk_fams_with_nb = 0
         rk_fams_called = 0
+        rk_own_hit_breakdown = Counter()
         rk_edges_by_tg: dict[str, tuple[int, int, float, list[tuple[str, float, float]]]] = {}
         with open(p_rk_edges) as f:
             for r in csv.DictReader(f, delimiter="\t"):
@@ -976,8 +1018,26 @@ COPY (
             if not res:
                 continue
             rk_fams_called += 1
-            own_st = "REDACTED_EVAL_SET" if fid in ban_set else "NO_OWN_PROFILE_HIT"
-            has_own = None if fid in ban_set else False
+            if fid in ban_set:
+                own_st = "REDACTED_EVAL_SET"
+                has_own = None
+            elif fid in rk_own_by_src:
+                own_st = "HAS_OWN_PROFILE_HIT"
+                has_own = True
+                srcs = rk_own_by_src[fid]
+                if "RAKPR_HMM" in srcs:
+                    rk_own_hit_breakdown["rakpr_hmm_hit_ge50"] += 1
+                    if res[0][0] >= 0.70:
+                        rk_own_hit_breakdown["rakpr_hmm_hit_ge70"] += 1
+                if "V81_MASTER" in srcs:
+                    rk_own_hit_breakdown["v81_master_hit_ge50"] += 1
+                rk_own_hit_breakdown["any_own_hit_ge50"] += 1
+                if res[0][0] >= 0.70:
+                    rk_own_hit_breakdown["any_own_hit_ge70"] += 1
+            else:
+                own_st = "NO_OWN_PROFILE_HIT"
+                has_own = False
+                rk_own_hit_breakdown["no_own_hit_ge50"] += 1
             for rank_i, (p_r, s_lbl, prov) in enumerate(res, 1):
                 assert not any(a in ban_set for a in prov["anchor_fam_ids"]), "BLINDNESS VIOLATION in RAK-PR!"
                 ev_mode = "SAME_LABEL_NEIGHBOUR" if prov["is_direct"] else "COOCCURRENCE_ONLY"
@@ -1005,10 +1065,10 @@ COPY (
                     "trans_score_frac": prov["trans_score_frac"],
                     "tot_sys_w_frac": prov["tot_sys_w_frac"],
                 })
-        print(f"  RAK-PR 72K scored: {rk_fams_with_nb:,} fams w/ anchor nb -> {rk_fams_called:,} called (>=0.50), {len(rk_rows):,} rows", flush=True)
+        print(f"  RAK-PR 72K scored: {rk_fams_with_nb:,} fams w/ anchor nb -> {rk_fams_called:,} called (>=0.50), own_hit={dict(rk_own_hit_breakdown)}", flush=True)
 
-        # 6. Run catalog-scale shuffled_operon_edges control across 500,000 eligible no-hit Core families!
-        print(f"=== [5/6] Running catalog-scale shuffled_operon_edges control on {SHUF_SAMPLE_N:,} eligible no-hit families ===", flush=True)
+        # 6. Run catalog-scale shuffled_operon_edges control on BOTH 500k eligible no-hit AND 100k eligible has-hit Core families!
+        print(f"=== [5/6] Running catalog-scale shuffled_operon_edges controls (500k no-hit + 100k has-hit) ===", flush=True)
         shuf_items = []
         with open(p_shuf_nohit) as f:
             for r in csv.DictReader(f, delimiter="\t"):
@@ -1020,7 +1080,19 @@ COPY (
 
         shuf_tot_n = sum(r["n"] for r in shuf_res)
         shuf_counts = {k: sum(r[k] for r in shuf_res) for k in ("ge50", "ge70", "ge90", "ge50_same", "ge70_same", "ge90_same", "ge50_cooc", "ge70_cooc", "ge90_cooc")}
-        print(f"  Shuffled control ({shuf_tot_n:,} eligible no-hit fams): {json.dumps(shuf_counts)} ({time.time()-t0:.1f}s)", flush=True)
+
+        shuf_hh_items = []
+        with open(p_shuf_hashit) as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                shuf_hh_items.append((r["fam_id"], int(r["n_genomes_total"]), int(r["deg"]), float(r["tot_w"])))
+        hh_csz = max(1, (len(shuf_hh_items) + 63) // 64)
+        hh_chunks = [(1000 + i, shuf_hh_items[i * hh_csz : (i + 1) * hh_csz]) for i in range(64) if i * hh_csz < len(shuf_hh_items)]
+        with ProcessPoolExecutor(max_workers=64) as ex:
+            shuf_hh_res = list(ex.map(_score_shuf_chunk, hh_chunks))
+
+        shuf_hh_tot_n = sum(r["n"] for r in shuf_hh_res)
+        shuf_hh_counts = {k: sum(r[k] for r in shuf_hh_res) for k in ("ge50", "ge70", "ge90", "ge50_same", "ge70_same", "ge90_same", "ge50_cooc", "ge70_cooc", "ge90_cooc")}
+        print(f"  Shuffled controls done: no-hit({shuf_tot_n:,})={shuf_counts['ge70']:,} @0.70; has-hit({shuf_hh_tot_n:,})={shuf_hh_counts['ge70']:,} @0.70 ({time.time()-t0:.1f}s)", flush=True)
 
         # 7. Combine all scored shards + RAK-PR, compute exact no-hit vs control & expected-false-call gate, set default_display, & write!
         print("=== [6/6] Merging catalog table, evaluating no-hit control gate, & writing final parquets ===", flush=True)
@@ -1056,15 +1128,12 @@ COPY (
                     fam_counts[(ost, gs, "ge90", "all")] += 1
                     fam_counts[(ost, gs, "ge90", em)] += 1
 
-        # Exact no-hit comparison vs shuffled_operon_edges AND vs Step 4A expected false calls!
+        # Exact no-hit AND has-hit comparisons vs shuffled_operon_edges (Wilson 95% CIs; NO fixed 2x pass mark!)
         n_elig_nohit_core = ddb_audit["n_elig_core_nohit_total"]
+        n_elig_hashit_core = ddb_audit["n_elig_core_hashit_total"]
         nohit_gate_report = {}
-        tier_nohit_allow_default = {}
-        for thr, k_shuf_key, tier_name in [
-            (0.50, "ge50", "MODERATE_SCORE_50_70"),
-            (0.70, "ge70", "HIGH_SCORE_70_90"),
-            (0.90, "ge90", "HIGH_SCORE_GE90"),
-        ]:
+        hashit_control_report = {}
+        for thr, k_shuf_key in [(0.50, "ge50"), (0.70, "ge70"), (0.90, "ge90")]:
             real_k = fam_counts[("NO_OWN_PROFILE_HIT", "v93_16p7m_operon", k_shuf_key, "all")]
             real_rate = real_k / max(1, n_elig_nohit_core)
             real_ci = wilson_ci(real_k, n_elig_nohit_core)
@@ -1079,42 +1148,138 @@ COPY (
             decoy_ci = wilson_ci(dk, dn)
             decoy_proj = round(decoy_rate * n_elig_nohit_core)
 
-            # Conservative display gate: real no-hit rate must clearly beat BOTH shuffled CI upper AND Step 4A decoy CI upper (by >=2x)
-            beats_both_2x = (real_ci[0] > 2.0 * shuf_ci[1]) and (real_ci[0] > 2.0 * decoy_ci[1])
             nohit_gate_report[f"ge_{thr:.2f}"] = {
+                "interval_method": "Wilson_95pct",
                 "n_elig_nohit_core_fams": n_elig_nohit_core,
                 "real_nohit_fams": real_k,
                 "real_nohit_rate": round(real_rate, 6),
-                "real_nohit_ci95": real_ci,
+                "real_nohit_wilson_ci95": real_ci,
                 "real_nohit_same_label_fams": fam_counts[("NO_OWN_PROFILE_HIT", "v93_16p7m_operon", k_shuf_key, "SAME_LABEL_NEIGHBOUR")],
                 "real_nohit_cooccurrence_only_fams": fam_counts[("NO_OWN_PROFILE_HIT", "v93_16p7m_operon", k_shuf_key, "COOCCURRENCE_ONLY")],
                 "shuffled_sample_k": shuf_k,
                 "shuffled_sample_n": shuf_tot_n,
                 "shuffled_rate": round(shuf_rate, 6),
-                "shuffled_ci95": shuf_ci,
+                "shuffled_wilson_ci95": shuf_ci,
                 "shuffled_projected_catalog_fams": shuf_proj,
                 "step4a_decoy_fpr_k": dk,
                 "step4a_decoy_fpr_n": dn,
                 "step4a_decoy_fpr": round(decoy_rate, 6),
-                "step4a_decoy_fpr_ci95": decoy_ci,
+                "step4a_decoy_fpr_wilson_ci95": decoy_ci,
                 "step4a_expected_false_catalog_fams": decoy_proj,
-                "real_exceeds_both_2x_upper_ci95": beats_both_2x,
+                "real_exceeds_step4a_expected_false_ci95_upper": (real_ci[0] > decoy_ci[1]),
             }
-            tier_nohit_allow_default[thr] = False  # Always hide no-hit by default unless explicitly enabled!
 
-        # Enforce conservative default_display:
-        #   - HAS_OWN_PROFILE_HIT: default_display = True for score >= 0.70 (HIGH_SCORE_GE90 & HIGH_SCORE_70_90); False for 0.50-0.70
-        #   - NO_OWN_PROFILE_HIT & REDACTED_EVAL_SET: default_display = False unconditionally (hidden by default; precision not measured!)
-        #     (If real_nohit clearly exceeds BOTH shuffled & expected false calls at >=0.90, we still keep conservative False here and
-        #      let checkpoint reviewer & scorer inspect the exact numbers before changing!)
+            hh_k = fam_counts[("HAS_OWN_PROFILE_HIT", "v93_16p7m_operon", k_shuf_key, "all")]
+            hh_rate = hh_k / max(1, n_elig_hashit_core)
+            hh_ci = wilson_ci(hh_k, n_elig_hashit_core)
+            sh_hh_k = shuf_hh_counts[k_shuf_key]
+            sh_hh_rate = sh_hh_k / max(1, shuf_hh_tot_n)
+            sh_hh_ci = wilson_ci(sh_hh_k, shuf_hh_tot_n)
+            hashit_control_report[f"ge_{thr:.2f}"] = {
+                "interval_method": "Wilson_95pct",
+                "n_elig_hashit_core_fams": n_elig_hashit_core,
+                "real_hashit_fams": hh_k,
+                "real_hashit_rate": round(hh_rate, 6),
+                "real_hashit_wilson_ci95": hh_ci,
+                "shuffled_hashit_sample_k": sh_hh_k,
+                "shuffled_hashit_sample_n": shuf_hh_tot_n,
+                "shuffled_hashit_rate": round(sh_hh_rate, 6),
+                "shuffled_hashit_wilson_ci95": sh_hh_ci,
+                "shuffled_hashit_projected_fams": round(sh_hh_rate * n_elig_hashit_core),
+                "enrichment_real_over_shuffled": round(hh_rate / max(1e-9, sh_hh_rate), 2),
+            }
+
+        # Enforce conservative default_display (c_c3 change 1: keep ALL RAK-PR rows hidden!):
+        #   - Core HAS_OWN_PROFILE_HIT AND score >= 0.70: default_display = True (40,701 families, 48,012 rows)
+        #   - ALL NO_OWN_PROFILE_HIT, ALL REDACTED_EVAL_SET, ALL RAK-PR, and 0.50-0.70 rows: default_display = False
         default_disp = [
-            (ost == "HAS_OWN_PROFILE_HIT" and sc >= 0.70)
-            for ost, sc in zip(own_sts, scores)
+            (gs == "v93_16p7m_operon" and ost == "HAS_OWN_PROFILE_HIT" and sc >= 0.70)
+            for gs, ost, sc in zip(g_srcs, own_sts, scores)
         ]
+
+        # c_c3 change 3: report agreement of top suggested type with family's own label among the 40,701 shown families
+        # (stated strictly as agreement with own lenient profile hit, NOT accuracy!)
+        shown_by_fam: dict[str, list[tuple[int, str, str]]] = defaultdict(list)
+        for fid, rk, st, em, dd in zip(f_ids, ranks, stmts, ev_modes, default_disp):
+            if dd:
+                shown_by_fam[fid].append((rk, st, em))
+        agree_stats = Counter()
+        for fid, items in shown_by_fam.items():
+            items.sort(key=lambda x: x[0])
+            own_lbls = anchor_all.get(fid, set())
+            top_st = items[0][1]
+            top_em = items[0][2]
+            agree_stats["shown_fams_total"] += 1
+            agree_stats[f"shown_fams_{top_em}"] += 1
+            if top_st in own_lbls:
+                agree_stats["top1_agrees_own_label"] += 1
+                agree_stats[f"top1_agrees_{top_em}"] += 1
+            if any(st in own_lbls for _, st, _ in items):
+                agree_stats["any_shown_agrees_own_label"] += 1
+                agree_stats[f"any_shown_agrees_{top_em}"] += 1
+        n_sh_tot = agree_stats["shown_fams_total"]
+        n_sh_same = agree_stats["shown_fams_SAME_LABEL_NEIGHBOUR"]
+        n_sh_cooc = agree_stats["shown_fams_COOCCURRENCE_ONLY"]
+        shown_own_agreement = {
+            "note": "Agreement between operon-suggested type and the family's own lenient profile label (NOT independent accuracy).",
+            "n_shown_fams": n_sh_tot,
+            "top1_agreement": {
+                "k": agree_stats["top1_agrees_own_label"],
+                "n": n_sh_tot,
+                "rate": round(agree_stats["top1_agrees_own_label"] / max(1, n_sh_tot), 4),
+                "wilson_ci95": wilson_ci(agree_stats["top1_agrees_own_label"], n_sh_tot),
+            },
+            "any_shown_agreement": {
+                "k": agree_stats["any_shown_agrees_own_label"],
+                "n": n_sh_tot,
+                "rate": round(agree_stats["any_shown_agrees_own_label"] / max(1, n_sh_tot), 4),
+                "wilson_ci95": wilson_ci(agree_stats["any_shown_agrees_own_label"], n_sh_tot),
+            },
+            "same_label_neighbour_top1_agreement": {
+                "k": agree_stats["top1_agrees_SAME_LABEL_NEIGHBOUR"],
+                "n": n_sh_same,
+                "rate": round(agree_stats["top1_agrees_SAME_LABEL_NEIGHBOUR"] / max(1, n_sh_same), 4),
+                "wilson_ci95": wilson_ci(agree_stats["top1_agrees_SAME_LABEL_NEIGHBOUR"], n_sh_same),
+            },
+            "cooccurrence_only_top1_agreement": {
+                "k": agree_stats["top1_agrees_COOCCURRENCE_ONLY"],
+                "n": n_sh_cooc,
+                "rate": round(agree_stats["top1_agrees_COOCCURRENCE_ONLY"] / max(1, n_sh_cooc), 4),
+                "wilson_ci95": wilson_ci(agree_stats["top1_agrees_COOCCURRENCE_ONLY"], n_sh_cooc),
+            },
+        }
+
         merged = merged.append_column("default_display", pa.array(default_disp, type=pa.bool_()))
 
         out_pq = OUT_DIR / "c3_layerB_systems_operon.parquet"
         pq.write_table(merged, out_pq, compression="zstd")
+
+        # c_c3 change 5: independent read-back regression & leak verification on written parquet!
+        rb = pq.read_table(out_pq)
+        assert rb.num_rows == merged.num_rows
+        rb_ancs = rb["anchor_fam_ids"].to_pylist()
+        rb_fids = rb["fam_id"].to_pylist()
+        rb_sts = rb["statement"].to_pylist()
+        rb_scs = rb["raw_model_score_20pct_prior"].to_pylist()
+        rb_osts = rb["own_profile_hit_status"].to_pylist()
+        rb_dds = rb["default_display"].to_pylist()
+        rb_gs = rb["graph_source"].to_pylist()
+        n_rb_leak = sum(1 for al in rb_ancs for a in al if a in ban_set)
+        assert n_rb_leak == 0, f"Read-back leak check failed: {n_rb_leak}"
+        assert all((not dd) for ost, dd in zip(rb_osts, rb_dds) if ost != "HAS_OWN_PROFILE_HIT")
+        assert all((not dd) for gs, dd in zip(rb_gs, rb_dds) if gs != "v93_16p7m_operon")
+        rb_sealed_ge50 = {
+            (fid, st): sc
+            for fid, st, sc in zip(rb_fids, rb_sts, rb_scs)
+            if fid in sealed_sys_set
+        }
+        b4a_sealed_ge50 = {k: v for k, v in b4a_sealed_map.items() if v >= 0.50}
+        assert set(rb_sealed_ge50.keys()) == set(b4a_sealed_ge50.keys()), "Read-back >=0.50 sealed key mismatch!"
+        rb_max_diff_ge50 = max(abs(rb_sealed_ge50[k] - b4a_sealed_ge50[k]) for k in b4a_sealed_ge50)
+        assert rb_max_diff_ge50 <= 0.0002
+        reg_check["readback_ge50_rows_matched"] = len(b4a_sealed_ge50)
+        reg_check["readback_ge50_max_abs_diff"] = round(rb_max_diff_ge50, 6)
+        reg_check["readback_banned_anchor_leaks"] = n_rb_leak
 
         audit = {
             "step": "stage_c_step_c3_systems_catalog",
@@ -1135,6 +1300,7 @@ COPY (
                 "n_fams_with_anchor_nb": rk_fams_with_nb,
                 "n_fams_called_ge50": rk_fams_called,
                 "n_rows_ge50": len(rk_rows),
+                "own_profile_hit_breakdown": dict(rk_own_hit_breakdown),
             },
             "catalog_unique_fams_by_status_graph_thr_mode": {
                 f"{k[0]}|{k[1]}|{k[2]}|{k[3]}": v for k, v in sorted(fam_counts.items())
@@ -1146,7 +1312,9 @@ COPY (
                 f"{k[0]}|{k[1]}": v for k, v in sorted(db_top1_counts.items())
             },
             "nohit_vs_shuffled_and_expected_false_calls": nohit_gate_report,
-            "default_display_rule": "HAS_OWN_PROFILE_HIT AND raw_model_score_20pct_prior >= 0.70 (ALL NO_OWN_PROFILE_HIT and REDACTED_EVAL_SET rows set default_display = False with precision_note = 'precision not measured')",
+            "hashit_vs_shuffled_control": hashit_control_report,
+            "shown_fams_agreement_with_own_label_not_accuracy": shown_own_agreement,
+            "default_display_rule": "Core v93_16p7m_operon AND HAS_OWN_PROFILE_HIT AND raw_model_score_20pct_prior >= 0.70 (ALL NO_OWN_PROFILE_HIT, REDACTED_EVAL_SET, RAK-PR, and 0.50-0.70 rows set default_display = False; no-hit rows hidden because real calls do not exceed Step 4A expected false calls)",
             "default_display_true_rows": sum(default_disp),
             "default_display_true_fams": sum(1 for rk, dd in zip(ranks, default_disp) if rk == 1 and dd),
             "outputs": {
