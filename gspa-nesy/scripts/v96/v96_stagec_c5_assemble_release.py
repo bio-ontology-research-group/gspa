@@ -291,7 +291,18 @@ def finalize_manifest() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--finalize-manifest", action="store_true")
+    ap.add_argument("--put-notes", default="")
     args = ap.parse_args()
+
+    if args.put_notes:
+        src = Path(args.put_notes)
+        assert src.exists()
+        REL_DIR.mkdir(parents=True, exist_ok=True)
+        dst = REL_DIR / "RELEASE_NOTES.md"
+        shutil.copy2(src, dst)
+        assert sha256_file(dst) == sha256_file(src)
+        print(json.dumps({"status": "NOTES_WRITTEN", "path": str(dst), "bytes": dst.stat().st_size, "sha256": sha256_file(dst)}, indent=2), flush=True)
+        return
 
     if args.finalize_manifest:
         finalize_manifest()
