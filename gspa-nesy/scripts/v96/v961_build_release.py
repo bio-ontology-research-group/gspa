@@ -82,12 +82,44 @@ CARRY_OVER_FILES = [
 ]
 
 # Exact label strings per Robert's decision (STATUS_scorer.md 2026-12-10, points 2 & 3)
+# and scorer recount requirement (score_requests/v961_release/result.md: hide 5 weak classes post hoc!)
 LABEL_TIER1 = "tier 1: ligand class agrees with curated annotation in blind test (353/419 pairs; 0.842 [0.804-0.876])"
 LABEL_TIER2 = "tier 2: ligand class agrees with curated annotation in blind test (444/654 pairs; 0.679 [0.642-0.715])"
 LABEL_UNVERIFIED = "element nearby, unverified"
 
+# Exact 16-model weak-class map matching the scorer's blind evaluation (score_requests/v961_release/result.md)
+WEAK_CLASS_MODELS: dict[str, tuple[str, str]] = {
+    # cobalamin: 28/91
+    "RF00174": ("cobalamin", "28/91"),
+    "RF01482": ("cobalamin", "28/91"),
+    "RF01689": ("cobalamin", "28/91"),
+    # c-di-GMP: 10/35
+    "RF01051": ("c-di-GMP", "10/35"),
+    "RF01786": ("c-di-GMP", "10/35"),
+    "RF03167": ("c-di-GMP", "10/35"),
+    "RF03168": ("c-di-GMP", "10/35"),
+    "RF03169": ("c-di-GMP", "10/35"),
+    "RF03170": ("c-di-GMP", "10/35"),
+    # guanidine (incl. RF01764 yjdF/azaaromatic grouped with guanidine in scorer map): 8/23
+    "RF00442": ("guanidine", "8/23"),
+    "RF01068": ("guanidine", "8/23"),
+    "RF01763": ("guanidine", "8/23"),
+    "RF01764": ("guanidine", "8/23"),
+    # c-di-AMP: 9/21
+    "RF00379": ("c-di-AMP", "9/21"),
+    # NiCo: 0/4
+    "RF02683": ("NiCo", "0/4"),
+    "RF03164": ("NiCo", "0/4"),
+}
+
+
+def weak_class_label(kn: str) -> str:
+    return f"element nearby; ligand class agreed with curated annotation in only {kn} blind-test families of this class"
+
+
 STATUS_TIER1 = "CURATED_SPROT_KEY2_PASS_TIER1_EXP_KEY1_INCONCLUSIVE"
 STATUS_TIER2 = "CURATED_SPROT_KEY2_PASS_TIER2_EXP_KEY1_INCONCLUSIVE"
+STATUS_WEAK_HIDDEN = "WEAK_CLASS_POSTHOC_HIDDEN_BELOW_CHANCE"
 STATUS_UNVERIFIED = "UNVERIFIED_BELOW_CHANCE_HIDDEN"
 
 
@@ -186,6 +218,8 @@ def mode_build() -> None:
 
     tiers = t_real["tier"].to_pylist()
     fids = t_real["fam_id"].to_pylist()
+    rmodels = t_real["rna_model"].to_pylist()
+    rclasses = t_real["rna_class"].to_pylist()
     disp_tier: list[str] = []
     disp_lbl: list[str] = []
     def_disp: list[bool] = []
@@ -193,44 +227,87 @@ def mode_build() -> None:
 
     tier_row_cnt = Counter()
     tier_fams: dict[str, set[str]] = {"tier1": set(), "tier2": set(), "unverified": set()}
+    shown_by_tier_rows = Counter()
+    shown_by_tier_fams: dict[str, set[str]] = {"tier1": set(), "tier2": set()}
+    weak_by_tier_class = Counter()
+    weak_by_tier_model = Counter()
     fams_shown: set[str] = set()
-    fams_unverified: set[str] = set()
+    fams_hidden: set[str] = set()  # any default_display == False row (unverified OR post-hoc hidden weak class)
+    fams_unverified_only_tier: set[str] = set()
+    fams_weak_hidden: set[str] = set()
     fams_all_ribo: set[str] = set()
 
-    for fid, t in zip(fids, tiers):
+    for fid, t, rm, rc in zip(fids, tiers, rmodels, rclasses):
         fams_all_ribo.add(fid)
         tier_row_cnt[t] += 1
         tier_fams[t].add(fid)
-        if t == "tier1":
-            disp_tier.append("tier1")
-            disp_lbl.append(LABEL_TIER1)
-            def_disp.append(True)
-            val_stat.append(STATUS_TIER1)
-            fams_shown.add(fid)
-        elif t == "tier2":
-            disp_tier.append("tier2")
-            disp_lbl.append(LABEL_TIER2)
-            def_disp.append(True)
-            val_stat.append(STATUS_TIER2)
-            fams_shown.add(fid)
+        wc = WEAK_CLASS_MODELS.get(rm)
+        if t in ("tier1", "tier2"):
+            disp_tier.append(t)  # Tier column UNCHANGED!
+            if wc is not None:
+                cls_name, kn = wc
+                disp_lbl.append(weak_class_label(kn))
+                def_disp.append(False)
+                val_stat.append(STATUS_WEAK_HIDDEN)
+                fams_hidden.add(fid)
+                fams_weak_hidden.add(fid)
+                weak_by_tier_class[(t, cls_name)] += 1
+                weak_by_tier_model[(t, cls_name, rm, rc)] += 1
+            else:
+                disp_lbl.append(LABEL_TIER1 if t == "tier1" else LABEL_TIER2)
+                def_disp.append(True)
+                val_stat.append(STATUS_TIER1 if t == "tier1" else STATUS_TIER2)
+                fams_shown.add(fid)
+                shown_by_tier_rows[t] += 1
+                shown_by_tier_fams[t].add(fid)
         elif t == "unverified":
             disp_tier.append("unverified")
             disp_lbl.append(LABEL_UNVERIFIED)
             def_disp.append(False)
             val_stat.append(STATUS_UNVERIFIED)
-            fams_unverified.add(fid)
+            fams_hidden.add(fid)
+            fams_unverified_only_tier.add(fid)
         else:
             raise ValueError(f"Unexpected tier value: {t!r}")
 
     assert tier_row_cnt["tier1"] == 1302 and len(tier_fams["tier1"]) == 1245
     assert tier_row_cnt["tier2"] == 5879 and len(tier_fams["tier2"]) == 5469
     assert tier_row_cnt["unverified"] == 275924
-    assert sum(def_disp) == 1302 + 5879 == 7181
+    # Verify exact scorer per-class weak counts (score_requests/v961_release/result.md)!
+    expected_weak = {
+        ("tier1", "cobalamin"): 209, ("tier1", "c-di-AMP"): 64, ("tier1", "guanidine"): 39,
+        ("tier1", "c-di-GMP"): 29, ("tier1", "NiCo"): 5,
+        ("tier2", "cobalamin"): 1391, ("tier2", "c-di-GMP"): 861, ("tier2", "c-di-AMP"): 357,
+        ("tier2", "guanidine"): 116, ("tier2", "NiCo"): 26,
+    }
+    for k, exp_v in expected_weak.items():
+        assert weak_by_tier_class[k] == exp_v, f"Weak class count mismatch for {k}: {weak_by_tier_class[k]} != {exp_v}"
+    n_weak_t1 = sum(v for (t, _c), v in weak_by_tier_class.items() if t == "tier1")
+    n_weak_t2 = sum(v for (t, _c), v in weak_by_tier_class.items() if t == "tier2")
+    assert n_weak_t1 == 346 and n_weak_t2 == 2751 and (n_weak_t1 + n_weak_t2) == 3097
+    assert shown_by_tier_rows["tier1"] == 1302 - 346 == 956
+    assert shown_by_tier_rows["tier2"] == 5879 - 2751 == 3128
+    assert sum(def_disp) == 956 + 3128 == 4084
     assert len(fams_all_ribo) == 238086
     # Verify forbidden wording never appears in any label!
     for lbl in set(disp_lbl):
         low = lbl.lower()
         assert "experimentally confirmed" not in low and "validated function" not in low
+
+    # Compute exact Swiss-Prot >=90% relative coverage on BOTH all tier1/2 and the remaining shown rows!
+    sprot_fams = set(pq.read_table(SRC_C1_SPROT_PQ, columns=["fam_id"])["fam_id"].to_pylist())
+    sprot_cov = {
+        "all_tier1_with_sprot90": len(tier_fams["tier1"] & sprot_fams),
+        "all_tier2_with_sprot90": len(tier_fams["tier2"] & sprot_fams),
+        "all_tier12_with_sprot90": len((tier_fams["tier1"] | tier_fams["tier2"]) & sprot_fams),
+        "shown_tier1_with_sprot90": len(shown_by_tier_fams["tier1"] & sprot_fams),
+        "shown_tier1_total": len(shown_by_tier_fams["tier1"]),
+        "shown_tier2_with_sprot90": len(shown_by_tier_fams["tier2"] & sprot_fams),
+        "shown_tier2_total": len(shown_by_tier_fams["tier2"]),
+        "shown_union_with_sprot90": len(fams_shown & sprot_fams),
+        "shown_union_total": len(fams_shown),
+        "shown_union_without_sprot90": len(fams_shown - sprot_fams),
+    }
 
     t_ribo_out = (
         t_real.select(base_cols)
@@ -254,14 +331,16 @@ def mode_build() -> None:
     v96_ribo_any = t_v96_sum["has_layerB_riboswitch_unverified"].to_pylist()
     v96_npres = t_v96_sum["n_layerB_pillars_present"].to_pylist()
 
-    new_ribo_unv = [f in fams_unverified for f in sum_fams]
+    # has_layerB_riboswitch_unverified = True iff family has >=1 hidden (default_display==False) riboswitch row
+    # (unverified OR post-hoc hidden weak class), preserving exact union == 238,086 == v9.6!
+    new_ribo_unv = [f in fams_hidden for f in sum_fams]
     new_ribo_disp = [f in fams_shown for f in sum_fams]
     new_ndisp = [
         int(a) + int(b) + int(c) + int(d)
         for a, b, c, d in zip(ec3_d, ec4_d, sys_d, new_ribo_disp)
     ]
 
-    # Hard invariants: union of (unverified | default_display) == exact v9.6 riboswitch presence on every row!
+    # Hard invariants: union of (hidden | default_display) == exact v9.6 riboswitch presence on every row!
     for i, (old_any, u, d) in enumerate(zip(v96_ribo_any, new_ribo_unv, new_ribo_disp)):
         assert old_any == (u or d), f"Riboswitch presence mismatch at row {i}: {old_any} != ({u} or {d})"
 
@@ -301,15 +380,16 @@ def mode_build() -> None:
     newly_shown_fams_only_via_ribo = sum(
         1 for a, b, c, d in zip(ec3_d, ec4_d, sys_d, new_ribo_disp) if (not (a or b or c)) and d
     )
-    fams_both_tier1_and_tier2 = len(tier_fams["tier1"] & tier_fams["tier2"])
-    fams_both_shown_and_unverified = len(fams_shown & fams_unverified)
-    fams_shown_only_no_unverified = len(fams_shown - fams_unverified)
+    fams_both_shown_t1_t2 = len(shown_by_tier_fams["tier1"] & shown_by_tier_fams["tier2"])
+    fams_both_shown_and_hidden = len(fams_shown & fams_hidden)
+    fams_shown_only_no_hidden = len(fams_shown - fams_hidden)
 
     # 5. Re-verify v9.6 untouched and write v961_release_verification.json
     print("=== [5/5] Writing v961_release_verification.json & re-verifying v9.6 untouched ===", flush=True)
     assert_v96_untouched()
     ver_doc = {
         "release": "GSPA v9.6.1",
+        "revision": "r2_weak_classes_hidden",
         "built_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": round(time.time() - t0, 2),
         "prior_release_v96_verified_untouched": True,
@@ -331,23 +411,49 @@ def mode_build() -> None:
             "sha256": sha256_file(out_ribo),
             "base_20_columns_bit_for_bit_equal_to_v96": True,
             "has_go_id": False,
-            "rows_by_tier": dict(sorted(tier_row_cnt.items())),
-            "distinct_fams_by_tier": {k: len(v) for k, v in sorted(tier_fams.items())},
-            "distinct_fams_tier1_and_tier2_overlap": fams_both_tier1_and_tier2,
-            "default_display_true_rows": sum(def_disp),
-            "default_display_true_fams": len(fams_shown),
-            "default_display_false_rows": tier_row_cnt["unverified"],
-            "distinct_fams_with_any_unverified_row": len(fams_unverified),
-            "distinct_fams_both_shown_and_unverified": fams_both_shown_and_unverified,
-            "distinct_fams_shown_only_zero_unverified": fams_shown_only_no_unverified,
+            "rows_by_tier_unchanged": dict(sorted(tier_row_cnt.items())),
+            "distinct_fams_by_tier_unchanged": {k: len(v) for k, v in sorted(tier_fams.items())},
+            "shown_rows_after_weak_class_exclusion": {
+                "tier1": shown_by_tier_rows["tier1"],
+                "tier2": shown_by_tier_rows["tier2"],
+                "total": sum(def_disp),
+            },
+            "shown_distinct_fams_after_weak_class_exclusion": {
+                "tier1": len(shown_by_tier_fams["tier1"]),
+                "tier2": len(shown_by_tier_fams["tier2"]),
+                "overlap_tier1_and_tier2": fams_both_shown_t1_t2,
+                "total_union": len(fams_shown),
+            },
+            "weak_classes_posthoc_hidden": {
+                "tier1_rows": n_weak_t1,
+                "tier2_rows": n_weak_t2,
+                "total_rows": n_weak_t1 + n_weak_t2,
+                "distinct_fams": len(fams_weak_hidden),
+                "by_tier_and_class": {f"{t}|{c}": v for (t, c), v in sorted(weak_by_tier_class.items())},
+                "by_tier_class_model_rnaclass": {
+                    f"{t}|{c}|{rm}|{rc}": v for (t, c, rm, rc), v in sorted(weak_by_tier_model.items())
+                },
+                "model_to_class_map": {k: {"class": v[0], "blind_kn": v[1]} for k, v in sorted(WEAK_CLASS_MODELS.items())},
+            },
+            "default_display_false_rows_total": t_ribo_out.num_rows - sum(def_disp),
+            "distinct_fams_with_any_hidden_row": len(fams_hidden),
+            "distinct_fams_with_any_unverified_tier_row": len(fams_unverified_only_tier),
+            "distinct_fams_both_shown_and_hidden": fams_both_shown_and_hidden,
+            "distinct_fams_shown_only_zero_hidden": fams_shown_only_no_hidden,
+            "sprot90_relative_coverage": sprot_cov,
             "display_labels": {
-                "tier1": LABEL_TIER1,
-                "tier2": LABEL_TIER2,
+                "tier1_shown": LABEL_TIER1,
+                "tier2_shown": LABEL_TIER2,
                 "unverified": LABEL_UNVERIFIED,
+                "weak_classes": {
+                    cls: weak_class_label(kn)
+                    for cls, kn in sorted({v for v in WEAK_CLASS_MODELS.values()})
+                },
             },
             "validation_status_values": {
-                "tier1": STATUS_TIER1,
-                "tier2": STATUS_TIER2,
+                "tier1_shown": STATUS_TIER1,
+                "tier2_shown": STATUS_TIER2,
+                "weak_class_hidden": STATUS_WEAK_HIDDEN,
                 "unverified": STATUS_UNVERIFIED,
             },
         },
@@ -357,6 +463,7 @@ def mode_build() -> None:
             "row_count": t_sum_out.num_rows,
             "sha256": sha256_file(out_sum),
             "all_8_non_riboswitch_display_columns_bit_for_bit_equal_to_v96": True,
+            "has_layerB_riboswitch_unverified_definition": "True iff family has >=1 default_display==False riboswitch row (unverified tier OR post-hoc hidden weak class); union with has_layerB_riboswitch_default_display equals exact 238,086 riboswitch families.",
             "contains_blended_scores": False,
             "v96_unique_fams_any_default_display": v96_any_disp,
             "v961_unique_fams_any_default_display": v961_any_disp,
@@ -396,24 +503,21 @@ def mode_finalize(notes_src: Path) -> None:
     # Write & self-verify MANIFEST.sha256
     file_info = write_manifest()
 
-    # Cross-check c9-v961-release Change 1 & Change 2 counts directly from raw files!
-    t_rb = pq.read_table(V961_REL / "v96_layerB_riboswitch_207k.parquet", columns=["fam_id", "display_tier"])
+    # Cross-check Swiss-Prot >=90% relative coverage on remaining default_display==True rows!
+    t_rb = pq.read_table(V961_REL / "v96_layerB_riboswitch_207k.parquet", columns=["fam_id", "display_tier", "default_display"])
     sprot_fams = set(pq.read_table(SRC_C1_SPROT_PQ, columns=["fam_id"])["fam_id"].to_pylist())
-    t1_fams = {f for f, t in zip(t_rb["fam_id"].to_pylist(), t_rb["display_tier"].to_pylist()) if t == "tier1"}
-    t2_fams = {f for f, t in zip(t_rb["fam_id"].to_pylist(), t_rb["display_tier"].to_pylist()) if t == "tier2"}
-    sh_fams = t1_fams | t2_fams
+    t1_sh = {f for f, t, d in zip(t_rb["fam_id"].to_pylist(), t_rb["display_tier"].to_pylist(), t_rb["default_display"].to_pylist()) if t == "tier1" and d}
+    t2_sh = {f for f, t, d in zip(t_rb["fam_id"].to_pylist(), t_rb["display_tier"].to_pylist(), t_rb["default_display"].to_pylist()) if t == "tier2" and d}
+    sh_fams = t1_sh | t2_sh
     sprot_overlap_check = {
         "shown_with_sprot90": len(sh_fams & sprot_fams),
         "shown_total": len(sh_fams),
-        "tier1_with_sprot90": len(t1_fams & sprot_fams),
-        "tier1_total": len(t1_fams),
-        "tier2_with_sprot90": len(t2_fams & sprot_fams),
-        "tier2_total": len(t2_fams),
+        "tier1_shown_with_sprot90": len(t1_sh & sprot_fams),
+        "tier1_shown_total": len(t1_sh),
+        "tier2_shown_with_sprot90": len(t2_sh & sprot_fams),
+        "tier2_shown_total": len(t2_sh),
         "shown_without_sprot90": len(sh_fams - sprot_fams),
     }
-    assert sprot_overlap_check["shown_with_sprot90"] == 1313, f"Unexpected sprot overlap: {sprot_overlap_check}"
-    assert sprot_overlap_check["tier1_with_sprot90"] == 567
-    assert sprot_overlap_check["tier2_with_sprot90"] == 819
 
     # Pack finished v961_* logs from scratch into a new archive (never overwrite prior logs_v961_release.tar.gz!)
     running_jid = os.environ.get("SLURM_JOB_ID", "")
