@@ -132,7 +132,8 @@ FROM base;
 -- Write canonical directed partner pairs (keeping top-15 strongest partners per fam_id per arm so file stays crisp!)
 COPY (
     WITH dir_p AS (
-        SELECT fam_a_id AS fam_id, fam_b_id AS partner_fam_id, substr(fam_a_id, 1, 1) AS stratum,
+        SELECT fam_a_id AS fam_id, fam_b_id AS partner_fam_id,
+               CASE WHEN fam_a_id LIKE 'rak%' THEN 'R' ELSE substr(fam_a_id, 1, 1) END AS stratum,
                arm, 'SAME_POSITION_PARTNER' AS assertion_type, 'does the same job as ' || fam_b_id AS statement,
                n_shared_neighbors, n_flank_brackets, neighbor_cosine, neighbor_jaccard,
                cooccur_frac_lin AS cooccur_frac, cooccur_frac_gen,
@@ -144,7 +145,8 @@ COPY (
                pair_score AS score, tier
         FROM scored_pairs
         UNION ALL
-        SELECT fam_b_id AS fam_id, fam_a_id AS partner_fam_id, substr(fam_b_id, 1, 1) AS stratum,
+        SELECT fam_b_id AS fam_id, fam_a_id AS partner_fam_id,
+               CASE WHEN fam_b_id LIKE 'rak%' THEN 'R' ELSE substr(fam_b_id, 1, 1) END AS stratum,
                arm, 'SAME_POSITION_PARTNER' AS assertion_type, 'does the same job as ' || fam_a_id AS statement,
                n_shared_neighbors, n_flank_brackets, neighbor_cosine, neighbor_jaccard,
                cooccur_frac_lin AS cooccur_frac, cooccur_frac_gen,
@@ -162,10 +164,10 @@ COPY (
 
 COPY (
     SELECT arm, tier, is_non_homologous, is_single_genus,
-           COUNT(*)::BIGINT AS n_undirected_pairs,
-           COUNT(DISTINCT fam_a_id)::BIGINT AS n_uniq_a
-    FROM scored_pairs
-    GROUP BY 1, 2, 3, 4 ORDER BY 1, 2
+           COUNT(*)::BIGINT AS n_directed_rows_in_parquet,
+           COUNT(DISTINCT fam_id)::BIGINT AS n_uniq_target_fams
+    FROM read_parquet('{pairs_pq}')
+    GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4
 ) TO '{pair_sum_tsv}' (HEADER true, DELIMITER '\t');
 """
         subprocess.run([DUCKDB, ":memory:"], input=sql_1.encode(), check=True)
@@ -382,6 +384,8 @@ COPY (
         out_func_pq = S1_WORK / "s1_function_calls.parquet"
         stmt_per_fam_tsv = shm / "s1_stmts_per_fam.tsv"
         func_sum_tsv = shm / "s1_func_summary.tsv"
+        func_seq_tsv = shm / "s1_func_seq_summary.tsv"
+        func_chk_tsv = shm / "s1_func_checks.tsv"
 
         sql_3 = f"""
 SET threads = 48;
@@ -391,6 +395,9 @@ SET temp_directory = '{ddb_tmp}';
 CREATE TEMP TABLE ban_all AS SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet');
 CREATE TEMP TABLE tier_err AS SELECT * FROM read_csv('{err_rows_tsv}', delim='\t', header=true);
 CREATE TEMP TABLE seq_base AS SELECT fam_id, top_v95_mf_go, n_v95_mf_ia2_ge50, has_layerB_ec4_default_display FROM read_parquet('{SHARED}/v95_seq_baseline_nonbanned.parquet');
+CREATE TEMP TABLE go_dag AS
+SELECT column0 AS child_go, column1 AS anc_go
+FROM read_csv('{SHARED}/refs_ctx/go-dag.tsv', delim='\t', header=false, comment='#', columns={{'column0':'VARCHAR','column1':'VARCHAR'}});
 
 COPY (
     SELECT
@@ -409,12 +416,16 @@ COPY (
         CASE WHEN b.fam_id IS NOT NULL THEN 'REDACTED_EVAL_SET'
              WHEN f.statement_kind = 'EC4' AND COALESCE(sb.has_layerB_ec4_default_display, false) THEN 'confirms_or_overlaps_ec4'
              WHEN sb.n_v95_mf_ia2_ge50 IS NULL OR sb.n_v95_mf_ia2_ge50 = 0 THEN 'new'
-             WHEN f.statement_kind = 'GO_MF' AND sb.top_v95_mf_go = f.statement THEN 'confirms'
+             WHEN f.statement_kind = 'GO_MF' AND (sb.top_v95_mf_go = f.statement OR d_conf.child_go IS NOT NULL) THEN 'confirms'
+             WHEN f.statement_kind = 'GO_MF' AND d_spec.child_go IS NOT NULL THEN 'more_specific'
+             WHEN f.statement_kind = 'GO_MF' THEN 'contradicts'
              ELSE 'more_specific' END AS seq_comparison
     FROM read_parquet('{raw_func_pq}') f
     LEFT JOIN ban_all b ON f.fam_id = b.fam_id
     LEFT JOIN tier_err te ON f.statement_kind = te.statement_kind AND f.tier = te.tier
     LEFT JOIN seq_base sb ON (b.fam_id IS NULL) AND f.fam_id = sb.fam_id
+    LEFT JOIN go_dag d_conf ON f.statement_kind = 'GO_MF' AND sb.top_v95_mf_go = d_conf.child_go AND f.statement = d_conf.anc_go
+    LEFT JOIN go_dag d_spec ON f.statement_kind = 'GO_MF' AND f.statement = d_spec.child_go AND sb.top_v95_mf_go = d_spec.anc_go
 ) TO '{out_func_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
 
 -- Statements per target family (REVIEW_scorer.md S1!)
@@ -440,19 +451,37 @@ COPY (
     WHERE rank_for_fam = 1
     GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4
 ) TO '{func_sum_tsv}' (HEADER true, DELIMITER '\t');
+
+COPY (
+    SELECT arm, statement_kind, tier, seq_comparison,
+           COUNT(*)::BIGINT AS n_rows, COUNT(DISTINCT fam_id)::BIGINT AS n_fams
+    FROM read_parquet('{out_func_pq}')
+    WHERE rank_for_fam = 1 AND all_partners_non_homologous AND NOT is_single_genus
+    GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4
+) TO '{func_seq_tsv}' (HEADER true, DELIMITER '\t');
+
+COPY (
+    SELECT
+        (SELECT COUNT(*) FROM read_parquet('{pairs_pq}'))::BIGINT AS total_pair_rows,
+        (SELECT COUNT(*) FROM read_parquet('{out_func_pq}'))::BIGINT AS total_func_rows,
+        (SELECT COUNT(*) FROM read_parquet('{out_func_pq}') f INNER JOIN ban_all b ON f.top_partner_fam_id = b.fam_id)::BIGINT AS banned_top_donor_leaks,
+        (SELECT COUNT(*) FROM read_parquet('{out_func_pq}') f INNER JOIN ban_all b ON f.fam_id = b.fam_id
+         WHERE f.seq_only_call IS NOT NULL OR f.seq_comparison != 'REDACTED_EVAL_SET')::BIGINT AS banned_seq_leaks
+) TO '{func_chk_tsv}' (HEADER true, DELIMITER '\t');
 """
         subprocess.run([DUCKDB, ":memory:"], input=sql_3.encode(), check=True)
+        chk_row = list(csv.DictReader(open(func_chk_tsv), delimiter="\t"))[0]
+        assert int(chk_row["banned_top_donor_leaks"]) == 0, f"Banned donor leak: {chk_row}"
+        assert int(chk_row["banned_seq_leaks"]) == 0, f"Banned seq leak: {chk_row}"
 
-        # Clean up large temporary DIAMOND files (keep s1_partner_pairs.parquet & s1_function_calls.parquet!)
+        # Clean up DIAMOND input temp shards & DB (keep dmnd_hits & cand pairs until freeze job after checkpoint GO!)
         shutil.rmtree(S1_WORK / "dmnd_q_shards", ignore_errors=True)
-        shutil.rmtree(DMND_DIR, ignore_errors=True)
         (S1_WORK / "s1_cand_reps.dmnd").unlink(missing_ok=True)
-        (S1_WORK / "s1_all_cand_pairs.parquet").unlink(missing_ok=True)
-        (S1_WORK / "s1_foldseek_pair_hits.parquet").unlink(missing_ok=True)
 
         audit = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "wall_seconds": round(time.time() - t0, 2),
+            "parquet_integrity_checks": chk_row,
             "pair_summary": list(csv.DictReader(open(pair_sum_tsv), delimiter="\t")),
             "dev_tier_calibration_and_val": tier_err_report,
             "dev_val_by_annot_regime": {
@@ -470,6 +499,7 @@ COPY (
             "dev_partner_ceiling_audit": list(csv.DictReader(open(dev_ceil_tsv), delimiter="\t")),
             "statements_per_target_family": list(csv.DictReader(open(stmt_per_fam_tsv), delimiter="\t")),
             "func_top1_counts_by_arm_kind_tier_stratum": list(csv.DictReader(open(func_sum_tsv), delimiter="\t")),
+            "func_top1_seq_comparison": list(csv.DictReader(open(func_seq_tsv), delimiter="\t")),
             "outputs": {
                 "s1_partner_pairs.parquet": {"bytes": pairs_pq.stat().st_size, "sha256": sha256_file(pairs_pq)},
                 "s1_function_calls.parquet": {"bytes": out_func_pq.stat().st_size, "sha256": sha256_file(out_func_pq)},

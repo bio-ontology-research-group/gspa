@@ -76,6 +76,8 @@ def assign_swap_tier(is_non_hom: bool, n_gen: int, n_sp: int, cf: float, n_slots
         return "HOMOLOGOUS_EXCLUDED_FROM_HEADLINE", 0.10
     if n_gen >= 2 and cf <= 0.05:
         return "T1_MULTIGENUS_NONHOM_CF05", 0.90
+    if n_gen >= 2 and cf <= 0.10:
+        return "T1B_MULTIGENUS_NONHOM_CF10", 0.80
     if n_sp >= 2 and cf <= 0.05:
         return "T2_MULTISPECIES_SINGLE_GENUS_CF05", 0.75
     if n_sp >= 2 and cf <= 0.10:
@@ -90,6 +92,8 @@ def assign_acc_tier(n_gen: int, n_sp: int, jac: float, dist: float) -> tuple[str
         return "T1_MULTIGENUS_JACC75_DIST3", 0.92
     if n_gen >= 2 and jac >= 0.60:
         return "T2_MULTIGENUS_JACC60", 0.80
+    if n_gen >= 2:
+        return "T2B_MULTIGENUS_LOW_JACC", 0.65
     if n_sp >= 2 and jac >= 0.75:
         return "T3_MULTISPECIES_SINGLE_GENUS_JACC75", 0.70
     if n_sp >= 2:
@@ -97,6 +101,26 @@ def assign_acc_tier(n_gen: int, n_sp: int, jac: float, dist: float) -> tuple[str
     if jac >= 0.85 and dist <= 2.0:
         return "SINGLE_SPECIES_ONLY_STRONG", 0.45
     return "SINGLE_SPECIES_ONLY", 0.30
+
+
+def canonical_stratum(fid: str) -> str:
+    if fid.startswith("WS"):
+        return "WS"
+    if fid.startswith("rak"):
+        return "R"
+    return fid[0]
+
+
+def load_go_dag(path: Path) -> set[tuple[str, str]]:
+    pairs: set[tuple[str, str]] = set()
+    with open(path) as f:
+        for line in f:
+            if not line or line.startswith("#"):
+                continue
+            ps = line.rstrip("\n").split("\t")
+            if len(ps) >= 2:
+                pairs.add((ps[0], ps[1]))
+    return pairs
 
 
 def main() -> None:
@@ -302,6 +326,7 @@ COPY (
         seq_mf_map = dict(zip(sb_tbl["fam_id"].to_pylist(), sb_tbl["top_v95_mf_go"].to_pylist()))
         seq_has_mf = set(f for f, n in zip(sb_tbl["fam_id"].to_pylist(), sb_tbl["n_v95_mf_ia2_ge50"].to_pylist()) if (n or 0) > 0)
         del sb_tbl
+        go_dag = load_go_dag(SHARED / "refs_ctx/go-dag.tsv")
 
         # Evaluate dev accuracy STRICTLY on tuning-species swaps (species_split == 'tuning_only' OR n_tuning_species >= 1
         # — even stricter: ONLY swaps discovered within `split == 'tuning'` species, NEVER touching heldout_only!)
@@ -372,7 +397,7 @@ COPY (
             nsp: int, ngen: int, nphy: int, nsl: int, nst_t: int, nst_p: int, cf: float,
             has_dmnd: bool, ev: float | None, has_fs: bool, non_hom: bool, sc: float, tr: str, serr: float,
         ) -> None:
-            strat = "WS" if fid.startswith("WS") else fid[0]
+            strat = canonical_stratum(fid)
             is_ban = fid in ban_all
             if is_ban:
                 s_call, s_cmp = None, "REDACTED_EVAL_SET"
@@ -383,8 +408,13 @@ COPY (
                 s_call = smf if smf else "none"
                 if fid not in seq_has_mf:
                     s_cmp = "new"
-                elif skind == "GO_MF" and smf == stmt:
-                    s_cmp = "confirms"
+                elif skind == "GO_MF":
+                    if smf == stmt or (smf is not None and (smf, stmt) in go_dag):
+                        s_cmp = "confirms"
+                    elif smf is not None and (stmt, smf) in go_dag:
+                        s_cmp = "more_specific"
+                    else:
+                        s_cmp = "contradicts"
                 else:
                     s_cmp = "more_specific"
             sw_rows["fam_id"].append(fid)
@@ -431,13 +461,13 @@ COPY (
                         ferr = float(tier_stated_err.get((sk, tier), 0.50))
                         for st in sorted(st_set)[:3]:
                             add_sw_row(tg, pt, arm, spl, "WITHIN_SPECIES_SWAP_FUNCTION", sk, st, nsp, ngen, nphy, nsl, nst_t, nst_p, cf, has_dmnd, ev, has_fs, non_hom, sc, tier, ferr)
-                            func_counts[(arm, sk, tier, "WS" if tg.startswith("WS") else tg[0])] += 1
+                            func_counts[(arm, sk, tier, canonical_stratum(tg))] += 1
                 if arm == "real" and pt in don_perm_map:
                     for sk, st_set in don_perm_map[pt].items():
                         ferr = float(tier_stated_err.get((sk, tier), 0.50))
                         for st in sorted(st_set)[:3]:
                             add_sw_row(tg, pt, "label_permuted", spl, "WITHIN_SPECIES_SWAP_FUNCTION", sk, st, nsp, ngen, nphy, nsl, nst_t, nst_p, cf, has_dmnd, ev, has_fs, non_hom, sc, tier, ferr)
-                            func_counts[("label_permuted", sk, tier, "WS" if tg.startswith("WS") else tg[0])] += 1
+                            func_counts[("label_permuted", sk, tier, canonical_stratum(tg))] += 1
 
         out_sw_pq = S6_WORK / "s6_swaps_predictions.parquet"
         pq.write_table(pa.table({
@@ -486,8 +516,8 @@ COPY (
             arm,
             fam_a,
             fam_b,
-            CASE WHEN fam_a LIKE 'WS%' THEN 'WS' ELSE substr(fam_a, 1, 1) END AS stratum_a,
-            CASE WHEN fam_b LIKE 'WS%' THEN 'WS' ELSE substr(fam_b, 1, 1) END AS stratum_b,
+            CASE WHEN fam_a LIKE 'WS%' THEN 'WS' WHEN fam_a LIKE 'rak%' THEN 'R' ELSE substr(fam_a, 1, 1) END AS stratum_a,
+            CASE WHEN fam_b LIKE 'WS%' THEN 'WS' WHEN fam_b LIKE 'rak%' THEN 'R' ELSE substr(fam_b, 1, 1) END AS stratum_b,
             COUNT(DISTINCT species)::INTEGER AS n_species_supporting,
             COUNT(DISTINCT genus)::INTEGER AS n_genera_supporting,
             COUNT(DISTINCT phylum)::SMALLINT AS n_phyla_supporting,
@@ -514,6 +544,7 @@ COPY (
         CASE
             WHEN n_genera_supporting >= 2 AND median_strain_jaccard >= 0.75 AND median_contig_dist_genes <= 3.0 THEN 0.92::FLOAT
             WHEN n_genera_supporting >= 2 AND median_strain_jaccard >= 0.60 THEN 0.80::FLOAT
+            WHEN n_genera_supporting >= 2 THEN 0.65::FLOAT
             WHEN n_species_supporting >= 2 AND median_strain_jaccard >= 0.75 THEN 0.70::FLOAT
             WHEN n_species_supporting >= 2 THEN 0.55::FLOAT
             WHEN median_strain_jaccard >= 0.85 AND median_contig_dist_genes <= 2.0 THEN 0.45::FLOAT
@@ -522,6 +553,7 @@ COPY (
         CASE
             WHEN n_genera_supporting >= 2 AND median_strain_jaccard >= 0.75 AND median_contig_dist_genes <= 3.0 THEN 'T1_MULTIGENUS_JACC75_DIST3'
             WHEN n_genera_supporting >= 2 AND median_strain_jaccard >= 0.60 THEN 'T2_MULTIGENUS_JACC60'
+            WHEN n_genera_supporting >= 2 THEN 'T2B_MULTIGENUS_LOW_JACC'
             WHEN n_species_supporting >= 2 AND median_strain_jaccard >= 0.75 THEN 'T3_MULTISPECIES_SINGLE_GENUS_JACC75'
             WHEN n_species_supporting >= 2 THEN 'T4_MULTISPECIES_SINGLE_GENUS'
             WHEN median_strain_jaccard >= 0.85 AND median_contig_dist_genes <= 2.0 THEN 'SINGLE_SPECIES_ONLY_STRONG'
@@ -533,10 +565,50 @@ COPY (
 COPY (
     SELECT arm, tier, is_multi_species, is_single_genus, COUNT(*)::BIGINT AS n_pairs
     FROM read_parquet('{out_ac_pq}')
-    GROUP BY 1, 2, 3, 4 ORDER BY 1, 2
+    GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4
 ) TO '{ac_sum_tsv}' (HEADER true, DELIMITER '\t');
 """
         subprocess.run([DUCKDB, ":memory:"], input=sql_ac.encode(), check=True)
+
+        # Direct parquet recount & strict 0-leak / tier-invariant verification!
+        recount_sw_tsv = shm / "s6_recount_sw.tsv"
+        recount_seq_tsv = shm / "s6_recount_seq.tsv"
+        recount_chk_tsv = shm / "s6_recount_chk.tsv"
+        sql_rec = f"""
+SET threads = 32;
+CREATE TEMP TABLE ban_all AS SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet');
+COPY (
+    SELECT arm, assertion_type, statement_kind, tier, is_non_homologous, is_single_genus, stratum,
+           COUNT(*)::BIGINT AS n_rows, COUNT(DISTINCT fam_id)::BIGINT AS n_fams
+    FROM read_parquet('{out_sw_pq}')
+    GROUP BY 1, 2, 3, 4, 5, 6, 7 ORDER BY 1, 2, 3, 4, 5, 6, 7
+) TO '{recount_sw_tsv}' (HEADER true, DELIMITER '\t');
+COPY (
+    SELECT arm, statement_kind, tier, seq_comparison, COUNT(*)::BIGINT AS n_rows, COUNT(DISTINCT fam_id)::BIGINT AS n_fams
+    FROM read_parquet('{out_sw_pq}')
+    WHERE assertion_type = 'WITHIN_SPECIES_SWAP_FUNCTION' AND is_non_homologous
+    GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4
+) TO '{recount_seq_tsv}' (HEADER true, DELIMITER '\t');
+COPY (
+    SELECT
+        (SELECT COUNT(*) FROM read_parquet('{out_sw_pq}'))::BIGINT AS total_sw_rows,
+        (SELECT COUNT(*) FROM read_parquet('{out_ac_pq}'))::BIGINT AS total_ac_rows,
+        (SELECT COUNT(*) FROM read_parquet('{out_sw_pq}') s INNER JOIN ban_all b ON s.partner_fam_id = b.fam_id
+         WHERE s.assertion_type = 'WITHIN_SPECIES_SWAP_FUNCTION')::BIGINT AS banned_donor_leaks,
+        (SELECT COUNT(*) FROM read_parquet('{out_sw_pq}') s INNER JOIN ban_all b ON s.fam_id = b.fam_id
+         WHERE s.seq_only_call IS NOT NULL OR s.seq_comparison != 'REDACTED_EVAL_SET')::BIGINT AS banned_seq_leaks,
+        (SELECT COUNT(*) FROM read_parquet('{out_ac_pq}')
+         WHERE (tier LIKE 'T1%' OR tier LIKE 'T2%') AND is_single_genus)::BIGINT AS acc_multigenus_tier_mismatch,
+        (SELECT COUNT(*) FROM read_parquet('{out_ac_pq}')
+         WHERE (tier LIKE 'T3%' OR tier LIKE 'T4%' OR tier LIKE 'SINGLE%') AND NOT is_single_genus)::BIGINT AS acc_singlegenus_tier_mismatch
+) TO '{recount_chk_tsv}' (HEADER true, DELIMITER '\t');
+"""
+        subprocess.run([DUCKDB, ":memory:"], input=sql_rec.encode(), check=True)
+        chk_row = list(csv.DictReader(open(recount_chk_tsv), delimiter="\t"))[0]
+        assert int(chk_row["banned_donor_leaks"]) == 0, f"Banned donor leak: {chk_row}"
+        assert int(chk_row["banned_seq_leaks"]) == 0, f"Banned seq leak: {chk_row}"
+        assert int(chk_row["acc_multigenus_tier_mismatch"]) == 0, f"Tier mismatch: {chk_row}"
+        assert int(chk_row["acc_singlegenus_tier_mismatch"]) == 0, f"Tier mismatch: {chk_row}"
 
         audit = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -547,6 +619,7 @@ COPY (
                 "Mapping proteins to catalog families (>=50% id, >=80% cov) assigned membership ONLY; zero labels rode along. "
                 "Dev accuracy below is reported STRICTLY on `species_split == 'tuning_only'` species and clean non-banned dev families."
             ),
+            "parquet_integrity_checks": chk_row,
             "homology_filter": {
                 "n_uniq_swap_fams": len(sw_fams),
                 "n_cat_reps_extracted": n_cat_ext,
@@ -558,6 +631,8 @@ COPY (
             "tuning_only_dev_accuracy_by_kind_tier": tuning_dev_report,
             "tuning_only_dev_accuracy_by_annot_stratum": tuning_dev_by_annot_stratum,
             "swap_func_counts_by_arm_kind_tier_stratum": {f"{k[0]}|{k[1]}|{k[2]}|{k[3]}": v for k, v in sorted(func_counts.items())},
+            "recount_swaps_by_arm_type_kind_tier_stratum": list(csv.DictReader(open(recount_sw_tsv), delimiter="\t")),
+            "recount_swaps_seq_comparison": list(csv.DictReader(open(recount_seq_tsv), delimiter="\t")),
             "accessory_unit_summary": list(csv.DictReader(open(ac_sum_tsv), delimiter="\t")),
             "outputs": {
                 "s6_swaps_predictions.parquet": {"bytes": out_sw_pq.stat().st_size, "sha256": sha256_file(out_sw_pq)},
