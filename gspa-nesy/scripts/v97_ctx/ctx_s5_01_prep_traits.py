@@ -162,12 +162,12 @@ def main() -> None:
         bac_votes: dict[tuple[int, str], set[int]] = defaultdict(set)
         with open(bac_path) as f:
             for r in csv.DictReader(f, delimiter="\t"):
-                act = r.get("activity", "").strip()
+                act = (r.get("activity") or "").strip()
                 if act not in ("+", "-"):
                     continue
-                gacc = r.get("genome", "").strip()
-                ec = r.get("ec", "").strip()
-                enz = r.get("enzyme", "").strip()
+                gacc = (r.get("genome") or "").strip()
+                ec = (r.get("ec") or "").strip()
+                enz = (r.get("enzyme") or "").strip()
                 if not gacc or not ec:
                     continue
                 m = GCF_RE.search(gacc)

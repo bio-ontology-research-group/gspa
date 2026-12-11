@@ -479,8 +479,8 @@ GROUP BY seq_id;
 CREATE TEMP TABLE v961_nonbanned AS
 SELECT
     fam_id,
-    has_layerB_chemistry_ec3_default_display,
-    has_layerB_exact_ec4_default_display,
+    has_layerB_ec3_default_display,
+    has_layerB_ec4_default_display,
     has_layerB_systems_default_display,
     has_layerB_riboswitch_default_display
 FROM read_parquet('{REL_V961}/v96_layerB_summary_by_family.parquet')
@@ -498,8 +498,8 @@ COPY (
         a.top_v95_bp_prob,
         a.top_v95_cc_go,
         a.top_v95_cc_prob,
-        COALESCE(b.has_layerB_chemistry_ec3_default_display, false) AS v961_has_ec3,
-        COALESCE(b.has_layerB_exact_ec4_default_display, false) AS v961_has_ec4,
+        COALESCE(b.has_layerB_ec3_default_display, false) AS v961_has_ec3,
+        COALESCE(b.has_layerB_ec4_default_display, false) AS v961_has_ec4,
         COALESCE(b.has_layerB_systems_default_display, false) AS v961_has_systems,
         COALESCE(b.has_layerB_riboswitch_default_display, false) AS v961_has_riboswitch
     FROM v95_nonbanned a

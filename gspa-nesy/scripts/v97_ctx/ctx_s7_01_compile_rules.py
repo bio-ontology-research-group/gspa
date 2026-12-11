@@ -240,14 +240,15 @@ def main() -> None:
     # (100% textbook prokaryotic taxonomy, ZERO derivation from GSPA or held-out proteins!)
     trait_rule_specs = [
         {
-            "rule_id": "TRAIT_MONODERM_NO_OM_LPS",
+            "rule_id": "TRAIT_MONODERM_BACTERIA_NO_OM_LPS",
             "rule_family": "OUTER_MEMBRANE_YES_NO",
             "constraint_type": "never_in_taxon",
-            "taxon_scope": "monoderm_prokaryotes:p__Bacillota(excl_diderm_classes),p__Actinomycetota,p__Mycoplasmatota,d__Archaea",
+            "taxon_scope": "monoderm_bacteria:p__Bacillota(excl_diderm_classes),p__Actinomycetota,p__Mycoplasmatota",
             "exception_clades": "c__Negativicutes,c__Halanaerobiia,c__Limnochordia,c__UBA4882,c__Dethiobacteria,c__Moorellia",
-            # Outer membrane (GO:0009279), LPS biosynthetic process (GO:0009103), LPS core/lipid A (GO:0009245/0009244),
+            # Outer membrane (GO:0009279), LPS biosynthetic process (GO:0009103),
             # LPS transport (GO:0015920), outer membrane assembly (GO:0043165) — strictly OM/LPS, never plasma membrane!
             "roots": {"GO:0009103", "GO:0015920", "GO:0009279", "GO:0043165"},
+            "exclude_name_substrings": [],
         },
         {
             "rule_id": "TRAIT_ENDOSPORE_BACILLOTA_ONLY",
@@ -255,19 +256,10 @@ def main() -> None:
             "constraint_type": "only_in_taxon",
             "taxon_scope": "p__Bacillota(Firmicutes)",
             "exception_clades": "",
-            # Strictly ENDOSPORE formation (GO:0030435 = sporulation resulting in formation of a cellular spore;
-            # verify definition! Better: use GO:0030435 ONLY if restricted vs GO:0030437 / GO:0043934 endospore-specific!)
-            # Let's include BOTH as separate rules so we audit exact GO OBO definitions cleanly!
-            "roots": {"GO:0030435"},
-        },
-        {
-            "rule_id": "TRAIT_ENDOSPORE_STRICT_TERMS_BACILLOTA_ONLY",
-            "rule_family": "SPORE_FORMER_YES_NO",
-            "constraint_type": "only_in_taxon",
-            "taxon_scope": "p__Bacillota(Firmicutes)",
-            "exception_clades": "",
-            # Strictly terms explicitly mentioning bacterial endospore in GO OBO (collected automatically below!)
+            # Strictly bacterial endospore GO terms (excludes broad GO:0030435 which includes myxospores/exospores
+            # in Myxococcota/Actinomycetota, and excludes eukaryotic microsporidian-type endospore GO:0090641!)
             "roots": set(),
+            "exclude_name_substrings": ["microsporidian"],
         },
         {
             "rule_id": "TRAIT_OXYGENIC_PHOTO_CYANOBACT_ONLY",
@@ -275,37 +267,43 @@ def main() -> None:
             "constraint_type": "only_in_taxon",
             "taxon_scope": "p__Cyanobacteriota",
             "exception_clades": "",
-            # Photosystem I (GO:0009522), Photosystem II (GO:0009523), phycobilisome (GO:0030089),
-            # chlorophyll biosynthetic process (GO:0015995) — oxygenic photosynthesis only (never bacteriochlorophyll!)
-            "roots": {"GO:0009522", "GO:0009523", "GO:0030089", "GO:0015995"},
+            # Strictly oxygenic photosynthesis: PSI (GO:0009522), PSII (GO:0009523), phycobilisome (GO:0030089),
+            # PSII oxygen-evolving complex (GO:0009654), chlorophyll a biosynthesis (GO:0033305).
+            # Explicitly excludes GO:0015995 parent and all bacteriochlorophyll terms (anoxygenic phototrophs!).
+            "roots": {"GO:0009522", "GO:0009523", "GO:0030089", "GO:0009654", "GO:0033305"},
+            "exclude_name_substrings": ["bacteriochlorophyll"],
         },
         {
-            "rule_id": "TRAIT_PEPTIDOGLYCAN_NO_ARCHAEA_MOLLICUTES",
+            "rule_id": "TRAIT_WALL_LESS_MOLLICUTES_NO_PG",
             "rule_family": "WALL_LESS_TAXA",
             "constraint_type": "never_in_taxon",
-            "taxon_scope": "d__Archaea,o__Mycoplasmatales,f__Mycoplasmataceae",
+            "taxon_scope": "o__Mycoplasmatales,f__Mycoplasmataceae,c__Mollicutes",
             "exception_clades": "",
-            # Bacterial-type peptidoglycan biosynthetic process (GO:0009252)
+            # Bacterial peptidoglycan biosynthetic process (GO:0009252) — sub-domain rule within Bacteria
             "roots": {"GO:0009252"},
+            "exclude_name_substrings": [],
         },
         {
-            "rule_id": "TRAIT_METHANOGENESIS_ARCHAEA_METHANOGENS_ONLY",
+            "rule_id": "TRAIT_METHANOGENESIS_METHANOGEN_CLADES_ONLY",
             "rule_family": "METHANOGENESIS",
             "constraint_type": "only_in_taxon",
-            "taxon_scope": "d__Archaea_methanogen_phyla(p__Methanobacteriota,p__Halobacteriota,p__Thermoplasmatota,p__Thermoproteota)",
+            "taxon_scope": "methanogen_archaea_phyla:p__Methanobacteriota,p__Halobacteriota,p__Thermoplasmatota,p__Thermoproteota",
             "exception_clades": "",
-            # Methanogenesis (GO:0015948)
+            # Methanogenesis (GO:0015948) — never in non-methanogen archaeal phyla or Bacteria
             "roots": {"GO:0015948"},
+            "exclude_name_substrings": [],
         },
     ]
 
-    # Auto-populate strictly endospore-named GO terms from go-basic.obo.gz (100% ontology definition driven)
+    # Auto-populate strictly bacterial endospore GO terms from go-basic.obo.gz (100% ontology definition driven)
     endospore_strict_roots = {
         gid for gid, info in go_terms.items()
-        if (not info["is_obsolete"]) and ("endospore" in info["name"].lower())
+        if (not info["is_obsolete"])
+        and ("endospore" in info["name"].lower())
+        and ("microsporidian" not in info["name"].lower())
     }
     for spec in trait_rule_specs:
-        if spec["rule_id"] == "TRAIT_ENDOSPORE_STRICT_TERMS_BACILLOTA_ONLY":
+        if spec["rule_id"] == "TRAIT_ENDOSPORE_BACILLOTA_ONLY":
             spec["roots"] = endospore_strict_roots
 
     for spec in trait_rule_specs:
@@ -313,7 +311,13 @@ def main() -> None:
         desc = set()
         for r in roots:
             desc |= anc_to_desc.get(r, {r})
-        desc = {g for g in desc if g in go_terms and not go_terms[g]["is_obsolete"]}
+        excl_subs = spec.get("exclude_name_substrings", [])
+        desc = {
+            g for g in desc
+            if g in go_terms
+            and not go_terms[g]["is_obsolete"]
+            and not any(sub in go_terms[g]["name"].lower() for sub in excl_subs)
+        }
         rules_meta.append({
             "rule_id": spec["rule_id"],
             "rule_family": spec["rule_family"],
