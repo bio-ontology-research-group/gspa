@@ -103,8 +103,10 @@ def parse_system_labels(
         t = expert_title.strip()
         if t:
             cand = f"Bakta_Expert:{t[:20]}"
-            all_lbls.add(cand)
-            strict_lbls.add(cand)
+            # ONLY keep Bakta_Expert titles belonging to the curated defense/specialized system vocabulary!
+            if cand in dev_vocab:
+                all_lbls.add(cand)
+                strict_lbls.add(cand)
     return all_lbls, strict_lbls
 
 
@@ -534,9 +536,14 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
         stmts_r = t_real["statement"].to_pylist()
         ngens_r = t_real["n_genera"].to_numpy(zero_copy_only=False)
 
-        dev_clean_fams = set(pq.read_table(SHARED / "dev_clean_all.parquet")["fam_id"].to_pylist())
-        dev_neg_pool = sorted([f for f in dev_clean_fams if f not in has_own_hit_fams and f not in sys_dev_set and f not in ban_all])
-        # Deterministic 20,000 negative dev families (exact 1:4 pos:neg = 20% prior matching targets_systems.tsv!)
+        # Sample 20,000 stratum-matched (E/F/G, matching targets_systems.tsv!) non-banned, non-system negative families!
+        # (Prevents E/F/G-vs-P degree shift that would bias the logistic calibrator if negatives came from 88%-P dev_clean_all!)
+        fv_all = pq.read_table(SHARED / "fam_vocab_all_multi.parquet", columns=["fam_id"])["fam_id"].to_pylist()
+        dev_neg_pool = sorted([
+            f for f in fv_all
+            if f[0] in ("E", "F", "G") and f not in has_own_hit_fams and f not in sys_dev_set and f not in ban_all
+        ])
+        del fv_all
         rng_d = np.random.default_rng(2026121103)
         if len(dev_neg_pool) > 20000:
             dev_neg_set = set(dev_neg_pool[i] for i in rng_d.choice(len(dev_neg_pool), size=20000, replace=False))
