@@ -510,16 +510,32 @@ FROM pairs p INNER JOIN tot t ON p.nb_sys = t.nb_sys
 WHERE p.cnt >= 3 AND (p.sw / (t.tot_sw + 3.0)) >= 0.03
 QUALIFY ROW_NUMBER() OVER (PARTITION BY p.nb_sys ORDER BY p.sw DESC) <= 25;
 
--- Label-permuted anchors (permute anchor fam_int -> system_type set within genus-count decile)
+-- Label-permuted anchors: assign the 2.67M anchor label-sets to RANDOM non-banned catalog families
+-- matched by genus-count decile (across ALL non-banned fam_stats families, NOT only among existing anchors!),
+-- so label_permuted truly tests BOTH system detection AND system-type specificity on the real op60 graph!
+CREATE TEMP TABLE nonbanned_cat_dec AS
+SELECT fs.fam_int, NTILE(10) OVER (ORDER BY COALESCE(fs.n_genera, 1), fs.fam_int) AS gd
+FROM fam_stats fs
+INNER JOIN fam_vocab v ON fs.fam_int = v.fam_int
+WHERE v.fam_id NOT IN (SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet'))
+  AND v.fam_id NOT IN (SELECT fam_id FROM read_parquet('{SHARED}/antifam_all.parquet'));
+
 CREATE TEMP TABLE anc_dec AS
-SELECT u.fam_int, NTILE(10) OVER (ORDER BY COALESCE(fs.n_genera, 1), u.fam_int) AS gd
+SELECT u.fam_int, COALESCE(cd.gd, 1) AS gd
 FROM (SELECT DISTINCT fam_int FROM anc_real) u
-LEFT JOIN fam_stats fs ON u.fam_int = fs.fam_int;
+LEFT JOIN nonbanned_cat_dec cd ON u.fam_int = cd.fam_int;
 
 CREATE TEMP TABLE anc_perm_map AS
-WITH o AS (SELECT fam_int, gd, ROW_NUMBER() OVER (PARTITION BY gd ORDER BY fam_int) AS rn FROM anc_dec),
-     s AS (SELECT fam_int AS new_fi, gd, ROW_NUMBER() OVER (PARTITION BY gd ORDER BY hash(fam_int, 2026121103::BIGINT), fam_int) AS rn FROM anc_dec)
-SELECT o.fam_int AS old_fi, s.new_fi FROM o JOIN s ON o.gd = s.gd AND o.rn = s.rn;
+WITH o AS (
+    SELECT fam_int, gd, ROW_NUMBER() OVER (PARTITION BY gd ORDER BY fam_int) AS rn
+    FROM anc_dec
+),
+s AS (
+    SELECT fam_int AS new_fi, gd, ROW_NUMBER() OVER (PARTITION BY gd ORDER BY hash(fam_int, 2026121103::BIGINT), fam_int) AS rn
+    FROM nonbanned_cat_dec
+)
+SELECT o.fam_int AS old_fi, s.new_fi
+FROM o INNER JOIN s ON o.gd = s.gd AND o.rn = s.rn;
 
 CREATE TEMP TABLE anc_perm AS
 SELECT m.new_fi AS fam_int, v.fam_id, a.system_type, a.db
@@ -620,12 +636,17 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
 
         dev_ng = t_dev["n_genera"].to_numpy(zero_copy_only=False)
         dev_nda = t_dev["n_direct_anchors"].to_numpy(zero_copy_only=False)
+        dev_strats = t_dev["stratum"].to_pylist()
         tier_oof = defaultdict(lambda: [0, 0, 0])  # [n_det_pos, n_type_ok, n_total]
-        for sc, ng, nda, yd, yt in zip(oof_p, dev_ng, dev_nda, y_dev, y_type_ok):
+        tier_strat_oof = defaultdict(lambda: [0, 0, 0])
+        for sc, ng, nda, st, yd, yt in zip(oof_p, dev_ng, dev_nda, dev_strats, y_dev, y_type_ok):
             tr_lbl = assign_s3_tier(float(sc), int(ng), int(nda))
             tier_oof[tr_lbl][0] += int(yd > 0.5)
             tier_oof[tr_lbl][1] += int(yt > 0.5)
             tier_oof[tr_lbl][2] += 1
+            tier_strat_oof[(st, tr_lbl)][0] += int(yd > 0.5)
+            tier_strat_oof[(st, tr_lbl)][1] += int(yt > 0.5)
+            tier_strat_oof[(st, tr_lbl)][2] += 1
 
         tier_stated_err = {}
         tier_oof_report = {}
@@ -640,7 +661,25 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
                 "stated_det_error_dev": det_err, "stated_type_error_dev": type_err,
             }
 
-        # OOF threshold summary (TPR on sys_dev_set vs FPR on dev_neg_set)
+        tier_strat_stated_err = {}
+        tier_strat_oof_report = {}
+        for (st, tl), (dp, tok, nt) in sorted(tier_strat_oof.items()):
+            if nt >= 20:
+                det_err = round((nt - dp + 1.0) / (nt + 2.0), 4)
+                used_fb = False
+            else:
+                det_err = tier_stated_err.get(tl, 0.5)
+                used_fb = True
+            tier_strat_stated_err[(st, tl)] = det_err
+            tier_strat_oof_report[f"{st}|{tl}"] = {
+                "oof_n_called": nt, "oof_det_pos": dp, "oof_type_ok": tok,
+                "oof_det_prec_at_dev_prior": round(dp / nt, 4) if nt else None,
+                "oof_type_prec_given_det": round(tok / dp, 4) if dp else None,
+                "stated_det_error_dev_used": det_err,
+                "used_pooled_fallback": used_fb,
+            }
+
+        # OOF threshold summary (TPR on sys_dev_set vs FPR on dev_neg_set) — pooled and per stratum
         oof_thr = {}
         for th in (0.50, 0.70, 0.85, 0.90):
             m = (oof_p >= th) & (dev_ng >= 2)
@@ -652,6 +691,41 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
                 "dev_neg_fpr": f"{neg_hit}/{len(dev_neg_set)} ({neg_hit/max(1,len(dev_neg_set)):.5f})",
                 "dev_type_acc_on_called_sys": f"{type_hit}/{pos_hit} ({type_hit/max(1,pos_hit):.4f})" if pos_hit else None,
             }
+        # Evaluate all 3 control arms on the EXACT same dev set (sys_dev_set + dev_neg_set) with frozen w_full!
+        ctrl_dev_eval = {}
+        for arm_lbl, pq_c in (
+            ("s3_lineage_synteny_contig_scrambled", p_cscr),
+            ("s3_lineage_synteny_genome_scrambled", p_gscr),
+            ("s3_lineage_synteny_label_permuted", p_perm),
+        ):
+            tc = pq.read_table(pq_c)
+            if tc.num_rows == 0:
+                ctrl_dev_eval[arm_lbl] = {"empty": True}
+                continue
+            Xc = featurize(tc)
+            Xc[:, 1:] = (Xc[:, 1:] - mu_full) / sd_full
+            pc = (1.0 / (1.0 + np.exp(-np.clip(Xc @ w_full, -30.0, 30.0))))
+            fc = tc["fam_id"].to_pylist()
+            sc_s = tc["statement"].to_pylist()
+            ng_c = tc["n_genera"].to_numpy(zero_copy_only=False)
+            best_c = {}
+            for i_c, f_c in enumerate(fc):
+                if f_c not in sys_dev_set and f_c not in dev_neg_set:
+                    continue
+                cur = best_c.get(f_c)
+                if cur is None or float(pc[i_c]) > cur[0]:
+                    best_c[f_c] = (float(pc[i_c]), int(ng_c[i_c]), sc_s[i_c])
+            arm_d = {}
+            for th in (0.50, 0.70, 0.85):
+                ph = sum(1 for f_c, (pr, ngv, _) in best_c.items() if f_c in sys_dev_set and pr >= th and ngv >= 2)
+                nh = sum(1 for f_c, (pr, ngv, _) in best_c.items() if f_c in dev_neg_set and pr >= th and ngv >= 2)
+                thit = sum(1 for f_c, (pr, ngv, stv) in best_c.items() if f_c in dev_strict_truth and pr >= th and ngv >= 2 and stv in dev_strict_truth[f_c])
+                arm_d[f"ge_{th:.2f}_ge2gen"] = {
+                    "dev_sys_recall": f"{ph}/{len(sys_dev_set)} ({ph/max(1,len(sys_dev_set)):.4f})",
+                    "dev_neg_fpr": f"{nh}/{len(dev_neg_set)} ({nh/max(1,len(dev_neg_set)):.5f})",
+                    "dev_type_acc_on_called_sys": f"{thit}/{ph} ({thit/max(1,ph):.4f})" if ph else None,
+                }
+            ctrl_dev_eval[arm_lbl] = arm_d
 
         # 4. Score ALL 4 arms of `s3_lineage_synteny` AND also include unchanged `b4a_rules` arm!
         print("=== [S3 4/4] Scoring all 4 s3_lineage_synteny arms + unchanged b4a_rules baseline ===", flush=True)
@@ -697,7 +771,7 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
             if has_own:
                 return has_own, st_o, "own_profile_hit", "confirms"
             if f in sb_has_bp:
-                return has_own, st_o, "v95_go_bp_only", "more_specific"
+                return has_own, st_o, "v95_go_bp_only", "not_comparable_sys_vs_go_bp"
             return has_own, st_o, "none", "new"
 
         for pq_in in (p_real, p_cscr, p_gscr, p_perm):
@@ -740,7 +814,7 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
             for i in sel_ord:
                 tr_l = assign_s3_tier(float(probs[i]), int(ngens[i]), int(ndas[i]))
                 tiers.append(tr_l)
-                st_errs.append(float(tier_stated_err.get(tr_l, 0.5)))
+                st_errs.append(float(tier_strat_stated_err.get((strats[i], tr_l), tier_stated_err.get(tr_l, 0.5))))
                 evs.append("OPERON_OP60_GENUS_DIRECT_AND_TRANS" if is_dirs[i] else "OPERON_OP60_GENUS_TRANS_ONLY")
                 ho, so, sc_s, scmp = seq_meta_for(fids[i])
                 has_own_l.append(ho)
@@ -829,7 +903,7 @@ COPY (
            COUNT(DISTINCT fam_id)::BIGINT AS n_fams,
            COUNT(DISTINCT CASE WHEN rank_for_fam = 1 THEN fam_id END)::BIGINT AS n_top1_fams
     FROM read_parquet('{out_pq}')
-    WHERE score >= 0.50 OR arm LIKE 'b4a_rules_%'
+    WHERE score >= 0.50
     GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4
 ) TO '{rec_sum_tsv}' (HEADER true, DELIMITER '\t');
 COPY (
@@ -869,8 +943,10 @@ COPY (
             "n_sys_dev_with_op60_cand": len(pos_top1),
             "n_dev_neg_pool_matched": len(dev_neg_set),
             "dev_oof_thresholds_ge2gen": oof_thr,
-            "dev_oof_by_tier": tier_oof_report,
-            "recount_from_parquet_ge50_and_b4a": list(csv.DictReader(open(rec_sum_tsv), delimiter="\t")),
+            "dev_oof_by_tier_pooled": tier_oof_report,
+            "dev_oof_by_stratum_tier_used_in_parquet": tier_strat_oof_report,
+            "dev_eval_control_arms": ctrl_dev_eval,
+            "recount_from_parquet_ge50": list(csv.DictReader(open(rec_sum_tsv), delimiter="\t")),
             "output_parquet": {
                 "path": str(out_pq),
                 "bytes": out_pq.stat().st_size,
