@@ -109,7 +109,7 @@ def main() -> None:
     S7_WORK.mkdir(parents=True, exist_ok=True)
     shm_dir = Path(f"/dev/shm/ctx_s7_02_{os.getpid()}")
     shm_dir.mkdir(parents=True, exist_ok=True)
-    ddb_tmp = shm_dir / "ddb"
+    ddb_tmp = S7_WORK / f"_tmp_ddb_s7_{os.getpid()}"
     ddb_tmp.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -192,8 +192,8 @@ def main() -> None:
         sum_t2_tsv = shm_dir / "sum_t2_singletons.tsv"
 
         sql = f"""
-SET threads = 128;
-SET memory_limit = '310GB';
+SET threads = 64;
+SET memory_limit = '200GB';
 SET temp_directory = '{ddb_tmp}';
 SET preserve_insertion_order = false;
 
@@ -242,10 +242,22 @@ INNER JOIN fam_vocab fv ON c.fam_id = fv.fam_id;
 --   2. Exact lineage-level presence for 2..4 genome families from fam_lineage_presence_ge2.parquet (mapped via representative genome per lineage)
 --   so ALL multi-gene families (n_genomes >= 2, Core + Tier1 + RAK-PR) are covered; Tier 2 singletons (1 genome -> single-genus)
 --   are counted explicitly in tier2_singleton_rule_calls below!
+CREATE TEMP TABLE trig_fams_ge5 AS
+SELECT t.fam_int
+FROM trig_fams t
+INNER JOIN fam_stats fs ON t.fam_int = fs.fam_int
+WHERE fs.n_genomes >= 5;
+
+CREATE TEMP TABLE trig_fams_lt5 AS
+SELECT t.fam_int
+FROM trig_fams t
+INNER JOIN fam_stats fs ON t.fam_int = fs.fam_int
+WHERE fs.n_genomes < 5;
+
 CREATE TEMP TABLE trig_fg_ge5 AS
 SELECT p.fam_int, p.g_idx
 FROM read_parquet('{SHARED}/fam_genome_presence_s5.parquet') p
-INNER JOIN trig_fams t ON p.fam_int = t.fam_int;
+INNER JOIN trig_fams_ge5 t ON p.fam_int = t.fam_int;
 
 CREATE TEMP TABLE lin_rep_g AS
 SELECT lineage_idx, MIN(g_idx)::INTEGER AS g_idx
@@ -255,10 +267,8 @@ GROUP BY lineage_idx;
 CREATE TEMP TABLE trig_fg_lt5 AS
 SELECT p.fam_int, lr.g_idx
 FROM read_parquet('{SHARED}/fam_lineage_presence_ge2.parquet') p
-INNER JOIN trig_fams t ON p.fam_int = t.fam_int
-INNER JOIN fam_stats fs ON t.fam_int = fs.fam_int
-INNER JOIN lin_rep_g lr ON p.lineage_idx = lr.lineage_idx
-WHERE fs.n_genomes < 5;
+INNER JOIN trig_fams_lt5 t ON p.fam_int = t.fam_int
+INNER JOIN lin_rep_g lr ON p.lineage_idx = lr.lineage_idx;
 
 CREATE TEMP TABLE trig_fg AS
 SELECT fam_int, g_idx FROM trig_fg_ge5
@@ -431,6 +441,7 @@ COPY (
         print(f"=== DONE S7 catalog audit in {audit['wall_seconds']}s ===", flush=True)
     finally:
         shutil.rmtree(shm_dir, ignore_errors=True)
+        shutil.rmtree(ddb_tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
