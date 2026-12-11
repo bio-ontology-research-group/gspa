@@ -273,26 +273,33 @@ COPY (
 ) TO '{raw_func_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
 
 -- Dev evaluation table + REQUIRED partner-ceiling audit (share of dev targets whose true function is carried by NO non-homologous partner at all!)
+CREATE TEMP TABLE tctx_dev AS
+SELECT fam_id FROM read_csv('{CTX_DIR}/public/targets_ctx.tsv', delim='\t', header=true)
+WHERE part = 'dev';
+
 CREATE TEMP TABLE dev_meta AS
-SELECT dc.fam_id, dc.stratum, dc.dev_fold, COALESCE(da.annotator_stratum, 'UNKNOWN') AS annot_stratum
+SELECT dc.fam_id, dc.stratum, dc.dev_fold,
+       COALESCE(da.annotator_stratum, 'UNKNOWN') AS annot_stratum,
+       (tc.fam_id IS NOT NULL) AS in_targets_ctx_dev
 FROM read_parquet('{SHARED}/dev_clean_all.parquet') dc
 LEFT JOIN read_parquet('{SHARED}/dev_annot_strata_clean.parquet') da ON dc.fam_id = da.fam_id
+LEFT JOIN tctx_dev tc ON dc.fam_id = tc.fam_id
 WHERE dc.fam_id NOT IN (SELECT fam_id FROM ban_all);
 
 CREATE TEMP TABLE dev_truth AS
-SELECT m.fam_id, m.stratum, m.dev_fold, m.annot_stratum, d.statement_kind, d.statement
+SELECT m.fam_id, m.stratum, m.dev_fold, m.annot_stratum, m.in_targets_ctx_dev, d.statement_kind, d.statement
 FROM dev_meta m
 INNER JOIN donors_real d ON m.fam_id = d.fam_id
-WHERE d.statement_kind IN ('EC4', 'KO', 'GO_MF');
+WHERE d.statement_kind IN ('EC4', 'KO', 'GO_MF', 'TRANSPORTER_SUBSTRATE');
 
 CREATE TEMP TABLE dev_has_truth AS
-SELECT DISTINCT fam_id, stratum, dev_fold, annot_stratum, statement_kind FROM dev_truth;
+SELECT DISTINCT fam_id, stratum, dev_fold, annot_stratum, in_targets_ctx_dev, statement_kind FROM dev_truth;
 
 -- Top-1 dev eval across all arms & homology statuses
 COPY (
     SELECT
         f.fam_id, f.arm, f.all_partners_non_homologous, f.statement_kind, f.statement, f.tier, f.raw_score,
-        f.n_genera, f.is_single_genus, ht.stratum, ht.dev_fold, ht.annot_stratum,
+        f.n_genera, f.is_single_genus, ht.stratum, ht.dev_fold, ht.annot_stratum, ht.in_targets_ctx_dev,
         (dt.statement IS NOT NULL) AS is_exact_match
     FROM read_parquet('{raw_func_pq}') f
     INNER JOIN dev_has_truth ht ON f.fam_id = ht.fam_id AND f.statement_kind = ht.statement_kind
@@ -328,56 +335,101 @@ COPY (
         subprocess.run([DUCKDB, ":memory:"], input=sql_2.encode(), check=True)
         print(f"  Completed 4-arm 1-hop function transfer & partner-ceiling audit ({time.time()-t0:.1f}s)", flush=True)
 
-        # 3. Fit stated_error_dev strictly on dev_train, verify on dev_val across TWO_ANNOTATORS_PRESENT vs ONE_ANNOTATOR_BLANK & per stratum!
-        print("=== [S1 02c 3/4] Calibrating stated_error_dev on dev_train and auditing dev_val (2 annot regimes + strata) ===", flush=True)
+        # 3. Fit stated_error_dev strictly per (statement_kind, stratum, tier) on dev_train (pooled fallback if n < 20),
+        #    verify on dev_val across TWO_ANNOTATORS_PRESENT vs ONE_ANNOTATOR_BLANK, per stratum, & targets_ctx dev!
+        print("=== [S1 02c 3/4] Calibrating per-stratum stated_error_dev on dev_train and auditing dev_val ===", flush=True)
         dt = pq.read_table(dev_eval_pq)
         tr_stats = defaultdict(lambda: [0, 0])
         va_stats = defaultdict(lambda: [0, 0])
-        va_by_regime = defaultdict(lambda: [0, 0])
+        tr_by_stratum = defaultdict(lambda: [0, 0])
         va_by_stratum = defaultdict(lambda: [0, 0])
+        tctx_by_stratum = defaultdict(lambda: [0, 0])
+        va_by_regime = defaultdict(lambda: [0, 0])
         arm_dev_acc = defaultdict(lambda: [0, 0])
 
-        for arm, nh, sk, tr, fold, reg, strat, ok in zip(
+        for arm, nh, sk, tr, fold, reg, strat, in_tctx, ok in zip(
             dt["arm"].to_pylist(), dt["all_partners_non_homologous"].to_pylist(),
             dt["statement_kind"].to_pylist(), dt["tier"].to_pylist(),
             dt["dev_fold"].to_pylist(), dt["annot_stratum"].to_pylist(),
-            dt["stratum"].to_pylist(), dt["is_exact_match"].to_pylist(),
+            dt["stratum"].to_pylist(), dt["in_targets_ctx_dev"].to_pylist(),
+            dt["is_exact_match"].to_pylist(),
         ):
             ok_i = int(bool(ok))
             if nh and tr in ("T1_STRONG_NONHOM_GE3GEN", "T2_MODERATE_NONHOM_GE2GEN", "T3_WEAK_NONHOM_GE2GEN"):
                 arm_dev_acc[(arm, sk, tr)][0] += ok_i
                 arm_dev_acc[(arm, sk, tr)][1] += 1
             if arm == "real":
+                if in_tctx:
+                    tctx_by_stratum[(sk, strat, tr)][0] += ok_i
+                    tctx_by_stratum[(sk, strat, tr)][1] += 1
                 if fold == "dev_train":
                     tr_stats[(sk, tr)][0] += ok_i
                     tr_stats[(sk, tr)][1] += 1
+                    tr_by_stratum[(sk, strat, tr)][0] += ok_i
+                    tr_by_stratum[(sk, strat, tr)][1] += 1
                 else:
                     va_stats[(sk, tr)][0] += ok_i
                     va_stats[(sk, tr)][1] += 1
                     va_by_regime[(sk, tr, reg)][0] += ok_i
                     va_by_regime[(sk, tr, reg)][1] += 1
-                    va_by_stratum[(sk, tr, strat)][0] += ok_i
-                    va_by_stratum[(sk, tr, strat)][1] += 1
+                    va_by_stratum[(sk, strat, tr)][0] += ok_i
+                    va_by_stratum[(sk, strat, tr)][1] += 1
 
-        err_rows_tsv = shm / "s1_tier_err.tsv"
+        all_tiers = (
+            "T1_STRONG_NONHOM_GE3GEN", "T2_MODERATE_NONHOM_GE2GEN", "T3_WEAK_NONHOM_GE2GEN",
+            "SINGLE_GENUS_EXCLUDED_FROM_HEADLINE", "HOMOLOGOUS_PARTNER_EXCLUDED_FROM_HEADLINE",
+        )
+        all_kinds = ("EC4", "KO", "GO_MF", "TRANSPORTER_SUBSTRATE")
+        all_strata = ("E", "F", "G", "P", "R")
+
+        tier_err_pooled = {}
         tier_err_report = {}
-        with open(err_rows_tsv, "wt", newline="") as f:
-            w = csv.writer(f, delimiter="\t")
-            w.writerow(["statement_kind", "tier", "stated_error_dev"])
-            all_keys = sorted(set(tr_stats.keys()) | set(va_stats.keys()))
-            for sk, tr in all_keys:
+        for sk in all_kinds:
+            for tr in all_tiers:
                 ok_t, tot_t = tr_stats[(sk, tr)]
                 ok_v, tot_v = va_stats[(sk, tr)]
-                serr = round((tot_t - ok_t + 1.0) / (tot_t + 2.0), 4)
-                w.writerow([sk, tr, serr])
+                if sk == "TRANSPORTER_SUBSTRATE" and tot_t < 20:
+                    ko_ok, ko_n = tr_stats[("KO", tr)]
+                    serr = round((ko_n - ko_ok + 1.0) / (ko_n + 2.0), 4)
+                    fb_ko = True
+                else:
+                    serr = round((tot_t - ok_t + 1.0) / (tot_t + 2.0), 4)
+                    fb_ko = False
+                tier_err_pooled[(sk, tr)] = serr
                 tier_err_report[f"{sk}|{tr}"] = {
-                    "dev_train_ok": ok_t, "dev_train_n": tot_t, "stated_error_dev": serr,
+                    "dev_train_ok": ok_t, "dev_train_n": tot_t, "stated_error_dev_pooled": serr,
+                    "used_ko_fallback": fb_ko,
                     "dev_val_ok": ok_v, "dev_val_n": tot_v, "dev_val_acc": round(ok_v / tot_v, 4) if tot_v else None,
                 }
-            # Fallback for TRANSPORTER_SUBSTRATE (uses KO tier error!)
-            for tr in ("T1_STRONG_NONHOM_GE3GEN", "T2_MODERATE_NONHOM_GE2GEN", "T3_WEAK_NONHOM_GE2GEN", "SINGLE_GENUS_EXCLUDED_FROM_HEADLINE", "HOMOLOGOUS_PARTNER_EXCLUDED_FROM_HEADLINE"):
-                ko_ok, ko_n = tr_stats[("KO", tr)]
-                w.writerow(["TRANSPORTER_SUBSTRATE", tr, round((ko_n - ko_ok + 1.0) / (ko_n + 2.0), 4)])
+
+        err_rows_tsv = shm / "s1_tier_err.tsv"
+        per_stratum_err_report = {}
+        with open(err_rows_tsv, "wt", newline="") as f:
+            w = csv.writer(f, delimiter="\t")
+            w.writerow(["statement_kind", "stratum", "tier", "stated_error_dev"])
+            for sk in all_kinds:
+                for strat in all_strata:
+                    for tr in all_tiers:
+                        ok_t, tot_t = tr_by_stratum[(sk, strat, tr)]
+                        ok_v, tot_v = va_by_stratum[(sk, strat, tr)]
+                        ok_tc, tot_tc = tctx_by_stratum[(sk, strat, tr)]
+                        if tot_t >= 20:
+                            serr = round((tot_t - ok_t + 1.0) / (tot_t + 2.0), 4)
+                            used_fb = False
+                        else:
+                            serr = tier_err_pooled[(sk, tr)]
+                            used_fb = True
+                        w.writerow([sk, strat, tr, serr])
+                        if tot_t > 0 or tot_v > 0 or tot_tc > 0:
+                            per_stratum_err_report[f"{sk}|{strat}|{tr}"] = {
+                                "dev_train_ok": ok_t, "dev_train_n": tot_t,
+                                "dev_val_ok": ok_v, "dev_val_n": tot_v,
+                                "dev_val_acc": round(ok_v / tot_v, 4) if tot_v else None,
+                                "targets_ctx_dev_ok": ok_tc, "targets_ctx_dev_n": tot_tc,
+                                "targets_ctx_dev_acc": round(ok_tc / tot_tc, 4) if tot_tc else None,
+                                "stated_error_dev_used": serr,
+                                "used_pooled_fallback": used_fb,
+                            }
 
         # 4. Write final s1_function_calls.parquet with seq_only_call / seq_comparison (redacted on banned!) & statements/target audit
         print("=== [S1 02c 4/4] Writing s1_function_calls.parquet & cleaning temporary DIAMOND files ===", flush=True)
@@ -386,6 +438,7 @@ COPY (
         func_sum_tsv = shm / "s1_func_summary.tsv"
         func_seq_tsv = shm / "s1_func_seq_summary.tsv"
         func_chk_tsv = shm / "s1_func_checks.tsv"
+        hom_brk_tsv = shm / "s1_hom_breakdown.tsv"
 
         sql_3 = f"""
 SET threads = 48;
@@ -419,14 +472,20 @@ COPY (
              WHEN f.statement_kind = 'GO_MF' AND (sb.top_v95_mf_go = f.statement OR d_conf.child_go IS NOT NULL) THEN 'confirms'
              WHEN f.statement_kind = 'GO_MF' AND d_spec.child_go IS NOT NULL THEN 'more_specific'
              WHEN f.statement_kind = 'GO_MF' THEN 'contradicts'
-             ELSE 'more_specific' END AS seq_comparison
+             ELSE 'not_comparable_vs_v95_gomf' END AS seq_comparison
     FROM read_parquet('{raw_func_pq}') f
     LEFT JOIN ban_all b ON f.fam_id = b.fam_id
-    LEFT JOIN tier_err te ON f.statement_kind = te.statement_kind AND f.tier = te.tier
+    LEFT JOIN tier_err te ON f.statement_kind = te.statement_kind AND f.stratum = te.stratum AND f.tier = te.tier
     LEFT JOIN seq_base sb ON f.fam_id = sb.fam_id
     LEFT JOIN go_dag d_conf ON sb.top_v95_mf_go = d_conf.child_go AND f.statement = d_conf.anc_go
     LEFT JOIN go_dag d_spec ON f.statement = d_spec.child_go AND sb.top_v95_mf_go = d_spec.anc_go
 ) TO '{out_func_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
+
+COPY (
+    SELECT arm, has_seq_sim_dmnd_1e3, has_struct_sim_foldseek, COUNT(*)::BIGINT AS n_directed_rows
+    FROM read_parquet('{pairs_pq}')
+    GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
+) TO '{hom_brk_tsv}' (HEADER true, DELIMITER '\t');
 
 -- Statements per target family (REVIEW_scorer.md S1!)
 COPY (
@@ -482,15 +541,13 @@ COPY (
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "wall_seconds": round(time.time() - t0, 2),
             "parquet_integrity_checks": chk_row,
+            "homology_flag_breakdown": list(csv.DictReader(open(hom_brk_tsv), delimiter="\t")),
             "pair_summary": list(csv.DictReader(open(pair_sum_tsv), delimiter="\t")),
-            "dev_tier_calibration_and_val": tier_err_report,
+            "dev_tier_calibration_and_val_pooled": tier_err_report,
+            "dev_tier_calibration_per_stratum_used_in_parquet": per_stratum_err_report,
             "dev_val_by_annot_regime": {
                 f"{k[0]}|{k[1]}|{k[2]}": {"ok": v[0], "n": v[1], "acc": round(v[0] / v[1], 4) if v[1] else None}
                 for k, v in sorted(va_by_regime.items())
-            },
-            "dev_val_by_stratum": {
-                f"{k[0]}|{k[1]}|{k[2]}": {"ok": v[0], "n": v[1], "acc": round(v[0] / v[1], 4) if v[1] else None}
-                for k, v in sorted(va_by_stratum.items())
             },
             "dev_acc_by_arm_nonhom_ge2gen": {
                 f"{k[0]}|{k[1]}|{k[2]}": {"ok": v[0], "n": v[1], "acc": round(v[0] / v[1], 4) if v[1] else None}
