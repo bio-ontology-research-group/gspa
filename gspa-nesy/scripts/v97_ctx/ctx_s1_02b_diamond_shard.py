@@ -42,7 +42,8 @@ def main() -> None:
     print(f"[S1 02b s{s:02d}] Loaded {len(want):,} query partner sets ({time.time()-t0:.1f}s)", flush=True)
 
     # Stream DIAMOND blastp --ultra-sensitive -e 1e-3 stdout straight into Python!
-    dmnd_tmp = S1_WORK / f"_tmp_dmnd_s{s:02d}_{os.getpid()}"
+    # Put tmpdir strictly on local node RAM-backed /dev/shm (192 GB free, ZERO Lustre iops quota!)
+    dmnd_tmp = Path(f"/dev/shm/dmnd_s{s:02d}_{os.getpid()}")
     dmnd_tmp.mkdir(parents=True, exist_ok=True)
     try:
         cmd = [
@@ -51,8 +52,8 @@ def main() -> None:
             "-d", str(dmnd_db),
             "--ultra-sensitive",
             "-e", "1e-3",
-            "--max-target-seqs", "2000",
-            "--block-size", "6.0",
+            "--max-target-seqs", "1000",
+            "--block-size", "2.0",
             "--index-chunks", "1",
             "--tmpdir", str(dmnd_tmp),
             "--threads", "128",

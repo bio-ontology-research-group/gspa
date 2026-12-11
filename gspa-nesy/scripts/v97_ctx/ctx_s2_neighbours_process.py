@@ -52,9 +52,8 @@ def wilson_ci(k: int, n: int, z: float = 1.959963984540054) -> tuple[float, floa
     return (round(max(0.0, c - h), 4), round(min(1.0, c + h), 4))
 
 
-def arm_aggregation_sql(arm_name: str, graph_pq: Path, donor_tbl: str, out_pq: Path) -> str:
-    # Edge eligibility based on genera (Change A: keep >= 1 genus so single-genus can be tagged & audited,
-    # while headline/tiers require n_genera >= 2!)
+def arm_aggregation_slice_sql(arm_name: str, graph_pq: Path, donor_tbl: str, part: int, n_parts: int, out_pq: Path) -> str:
+    # Disjoint target slice (tg % n_parts = part) -> 8x lower peak RAM, zero OOM!
     return f"""
 CREATE OR REPLACE TEMP TABLE dir_edges AS
 SELECT fam_a AS tg, fam_b AS nb,
@@ -64,7 +63,7 @@ SELECT fam_a AS tg, fam_b AS nb,
        GREATEST(n_lineages_op60, n_lineages_w3_ss) AS n_lin_edge,
        n_genera_op60, n_genera_ge10contig
 FROM read_parquet('{graph_pq}')
-WHERE n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2)
+WHERE (fam_a % {n_parts}) = {part} AND (n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2))
 UNION ALL
 SELECT fam_b AS tg, fam_a AS nb,
        GREATEST(n_genera_op60, n_genera_w3_ss) AS n_gen_edge,
@@ -73,13 +72,7 @@ SELECT fam_b AS tg, fam_a AS nb,
        GREATEST(n_lineages_op60, n_lineages_w3_ss) AS n_lin_edge,
        n_genera_op60, n_genera_ge10contig
 FROM read_parquet('{graph_pq}')
-WHERE n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2);
-
-CREATE OR REPLACE TEMP TABLE nb_deg AS
-SELECT nb, COUNT(*)::DOUBLE AS deg,
-       (1.0 / ln(2.718281828 + COUNT(*)::DOUBLE))::DOUBLE AS idf_w
-FROM dir_edges
-GROUP BY nb;
+WHERE (fam_b % {n_parts}) = {part} AND (n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2));
 
 CREATE OR REPLACE TEMP TABLE w_edges AS
 SELECT
@@ -87,9 +80,6 @@ SELECT
     (ln(1.0 + e.n_gen_edge::DOUBLE) * d.idf_w * (CASE WHEN e.n_genera_op60 >= 2 THEN 1.5 ELSE 1.0 END))::DOUBLE AS edge_w
 FROM dir_edges e
 INNER JOIN nb_deg d ON e.nb = d.nb;
-
-CREATE OR REPLACE TEMP TABLE donor_has_kind AS
-SELECT DISTINCT fam_int, statement_kind FROM {donor_tbl};
 
 CREATE OR REPLACE TEMP TABLE tg_denom AS
 SELECT
@@ -114,13 +104,14 @@ SELECT
     MAX(e.n_lin_edge)::INTEGER AS n_lineages,
     MAX(e.n_genera_ge10contig)::INTEGER AS n_genera_ge10contig,
     SUM(e.edge_w)::DOUBLE AS sum_w_agree,
-    list(vnb.fam_id ORDER BY e.edge_w DESC)[:10] AS supporting_neighbor_fams
+    list(vnb.fam_id ORDER BY e.edge_w DESC)[:5] AS supporting_neighbor_fams
 FROM w_edges e
 INNER JOIN {donor_tbl} d ON e.nb = d.fam_int
 INNER JOIN fam_vocab vnb ON e.nb = vnb.fam_int
 WHERE e.nb != e.tg
 GROUP BY e.tg, d.statement_kind, d.statement
-HAVING COUNT(DISTINCT e.nb) >= 1;
+HAVING COUNT(DISTINCT e.nb) >= 2
+    OR (d.statement_kind = 'KEGG_MODULE' AND COUNT(DISTINCT e.nb) = 1 AND MAX(e.n_gen_edge) >= 3);
 
 COPY (
     WITH scored AS (
@@ -151,8 +142,6 @@ COPY (
         FROM raw_votes r
         INNER JOIN tg_denom td ON r.tg = td.tg AND r.statement_kind = td.statement_kind
         INNER JOIN fam_vocab vtg ON r.tg = vtg.fam_int
-        WHERE r.n_agreeing_neighbors >= 2
-           OR (r.statement_kind = 'KEGG_MODULE' AND r.n_agreeing_neighbors = 1 AND r.n_genera >= 3)
     )
     SELECT
         *,
@@ -163,9 +152,7 @@ COPY (
 
 DROP TABLE raw_votes;
 DROP TABLE tg_denom;
-DROP TABLE donor_has_kind;
 DROP TABLE w_edges;
-DROP TABLE nb_deg;
 DROP TABLE dir_edges;
 """
 
@@ -198,10 +185,26 @@ def main() -> None:
     dev_eval_pq = S2_WORK / "s2_dev_eval_rows.parquet"
 
     try:
-        print("=== [S2 1/3] Running exact same neighbour-process code on 4 arms (real, contig_scrambled, genome_scrambled, label_permuted) ===", flush=True)
-        sql = f"""
-SET threads = 128;
-SET memory_limit = '320GB';
+        print("=== [S2 1/3] Running exact same neighbour-process code on 4 arms (8-slice low-RAM per arm!) ===", flush=True)
+        N_PARTS = 8
+        arm_specs = [
+            ("real", SHARED / "neighbour_graph_3arm_real.parquet", "donors_real", p_real),
+            ("contig_scrambled", SHARED / "neighbour_graph_3arm_contig_scrambled.parquet", "donors_real", p_cscr),
+            ("genome_scrambled", SHARED / "neighbour_graph_3arm_genome_scrambled.parquet", "donors_real", p_gscr),
+            ("label_permuted", SHARED / "neighbour_graph_3arm_real.parquet", "donors_perm", p_perm),
+        ]
+        for arm_name, graph_pq, donor_tbl, out_arm_pq in arm_specs:
+            t_arm = time.time()
+            slice_pqs = []
+            slice_sqls = []
+            for part in range(N_PARTS):
+                spq = ddb_tmp / f"s2_{arm_name}_p{part}.parquet"
+                slice_pqs.append(spq)
+                slice_sqls.append(arm_aggregation_slice_sql(arm_name, graph_pq, donor_tbl, part, N_PARTS, spq))
+            p_list_sql = "[" + ", ".join(f"'{p}'" for p in slice_pqs) + "]"
+            arm_sql = f"""
+SET threads = 32;
+SET memory_limit = '180GB';
 SET temp_directory = '{ddb_tmp}';
 SET preserve_insertion_order = false;
 
@@ -213,35 +216,46 @@ SELECT d.fam_int, d.statement_kind, d.statement, d.go_ia
 FROM read_parquet('{SHARED}/donor_labels_kegg_mod_gobp.parquet') d
 WHERE d.fam_id NOT IN (SELECT fam_id FROM ban_all);
 
--- Label-permuted donors matched by genus-count decile
 CREATE TEMP TABLE donor_fams_dec AS
-SELECT
-    u.fam_int,
-    NTILE(10) OVER (ORDER BY COALESCE(fs.n_genera, 1), u.fam_int) AS gen_dec
+SELECT u.fam_int, NTILE(10) OVER (ORDER BY COALESCE(fs.n_genera, 1), u.fam_int) AS gen_dec
 FROM (SELECT DISTINCT fam_int FROM donors_real) u
 LEFT JOIN read_parquet('{SHARED}/fam_lineage_stats.parquet') fs ON u.fam_int = fs.fam_int;
 
 CREATE TEMP TABLE donor_perm_map AS
-WITH orig AS (
-    SELECT fam_int, gen_dec, ROW_NUMBER() OVER (PARTITION BY gen_dec ORDER BY fam_int) AS rn FROM donor_fams_dec
-),
-shuf AS (
-    SELECT fam_int AS new_fam_int, gen_dec,
-           ROW_NUMBER() OVER (PARTITION BY gen_dec ORDER BY hash(fam_int, 2026121102::BIGINT), fam_int) AS rn
-    FROM donor_fams_dec
-)
+WITH orig AS (SELECT fam_int, gen_dec, ROW_NUMBER() OVER (PARTITION BY gen_dec ORDER BY fam_int) AS rn FROM donor_fams_dec),
+     shuf AS (SELECT fam_int AS new_fam_int, gen_dec, ROW_NUMBER() OVER (PARTITION BY gen_dec ORDER BY hash(fam_int, 2026121102::BIGINT), fam_int) AS rn FROM donor_fams_dec)
 SELECT o.fam_int AS old_fam_int, s.new_fam_int FROM orig o JOIN shuf s ON o.gen_dec = s.gen_dec AND o.rn = s.rn;
 
 CREATE TEMP TABLE donors_perm AS
 SELECT m.new_fam_int AS fam_int, d.statement_kind, d.statement, d.go_ia
 FROM donors_real d INNER JOIN donor_perm_map m ON d.fam_int = m.old_fam_int;
 
-{arm_aggregation_sql("real", SHARED / "neighbour_graph_3arm_real.parquet", "donors_real", p_real)}
-{arm_aggregation_sql("contig_scrambled", SHARED / "neighbour_graph_3arm_contig_scrambled.parquet", "donors_real", p_cscr)}
-{arm_aggregation_sql("genome_scrambled", SHARED / "neighbour_graph_3arm_genome_scrambled.parquet", "donors_real", p_gscr)}
-{arm_aggregation_sql("label_permuted", SHARED / "neighbour_graph_3arm_real.parquet", "donors_perm", p_perm)}
+CREATE TEMP TABLE donor_has_kind AS SELECT DISTINCT fam_int, statement_kind FROM {donor_tbl};
 
--- Dev-only evaluation table (STRICTLY dev_clean_all.parquet; ZERO banned families!)
+CREATE TEMP TABLE nb_deg AS
+SELECT nb, COUNT(*)::DOUBLE AS deg, (1.0 / ln(2.718281828 + COUNT(*)::DOUBLE))::DOUBLE AS idf_w
+FROM (
+    SELECT fam_b AS nb FROM read_parquet('{graph_pq}') WHERE n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2)
+    UNION ALL
+    SELECT fam_a AS nb FROM read_parquet('{graph_pq}') WHERE n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2)
+) GROUP BY nb;
+
+{"".join(slice_sqls)}
+
+COPY (SELECT * FROM read_parquet({p_list_sql})) TO '{out_arm_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
+"""
+            subprocess.run([DUCKDB, ":memory:"], input=arm_sql.encode(), check=True)
+            for spq in slice_pqs:
+                spq.unlink(missing_ok=True)
+            print(f"  Completed S2 arm={arm_name} in {time.time()-t_arm:.1f}s", flush=True)
+
+        sql = f"""
+SET threads = 48;
+SET memory_limit = '180GB';
+SET temp_directory = '{ddb_tmp}';
+SET preserve_insertion_order = false;
+
+CREATE TEMP TABLE ban_all AS SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet');
 CREATE TEMP TABLE dev_truth AS
 SELECT dc.fam_id, dc.stratum, dc.in_ctx_dev, dc.dev_fold, d.statement_kind, d.statement
 FROM read_parquet('{SHARED}/dev_clean_all.parquet') dc
