@@ -272,7 +272,7 @@ COPY (
 
 -- Dev evaluation table + REQUIRED partner-ceiling audit (share of dev targets whose true function is carried by NO non-homologous partner at all!)
 CREATE TEMP TABLE dev_meta AS
-SELECT dc.fam_id, dc.stratum, dc.dev_fold, COALESCE(da.annot_stratum, 'UNKNOWN') AS annot_stratum
+SELECT dc.fam_id, dc.stratum, dc.dev_fold, COALESCE(da.annotator_stratum, 'UNKNOWN') AS annot_stratum
 FROM read_parquet('{SHARED}/dev_clean_all.parquet') dc
 LEFT JOIN read_parquet('{SHARED}/dev_annot_strata_clean.parquet') da ON dc.fam_id = da.fam_id
 WHERE dc.fam_id NOT IN (SELECT fam_id FROM ban_all);

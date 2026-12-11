@@ -281,7 +281,7 @@ COPY (
         print("=== [S6 05 3/5] Building swap partner + function predictions (tuning-species-only calibration!) ===", flush=True)
         ban_all = set(pq.read_table(SHARED / "banlist_all_165902.parquet")["fam_id"].to_pylist())
         dev_strata_tbl = pq.read_table(SHARED / "dev_annot_strata_clean.parquet")
-        dev_stratum_map = dict(zip(dev_strata_tbl["fam_id"].to_pylist(), dev_strata_tbl["annot_stratum"].to_pylist()))
+        dev_stratum_map = dict(zip(dev_strata_tbl["fam_id"].to_pylist(), dev_strata_tbl["annotator_stratum"].to_pylist()))
         del dev_strata_tbl
 
         # Load clean non-banned donors (EC4, KO, TRANSPORTER_SUBSTRATE, GO_MF) + label_permuted donors
