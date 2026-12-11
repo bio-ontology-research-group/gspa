@@ -213,17 +213,17 @@ FROM read_parquet('{pairs_pq}');
 -- 1-hop votes: strictly separated into non_homologous_only vs homologous_partners!
 CREATE TEMP TABLE votes_all AS
 WITH raw_v AS (
-    SELECT p.fam_id, p.stratum, p.arm, p.is_non_homologous, d.statement_kind, d.statement,
-           p.partner_fam_id, p.pair_score, p.n_genera_min, p.n_families_tax_pair, p.n_phyla_pair, p.n_lineages_target,
-           p.n_flank_brackets, p.n_shared_neighbors, p.neighbor_cosine, p.cooccur_frac, p.is_single_genus
-    FROM dpairs p INNER JOIN donors_real d ON p.partner_fam_id = d.fam_id
-    WHERE p.fam_id != p.partner_fam_id
+    SELECT v.fam_id, v.stratum, v.arm, v.is_non_homologous, d.statement_kind, d.statement,
+           v.partner_fam_id, v.pair_score, v.pair_tier, v.n_genera_min, v.n_families_tax_pair, v.n_phyla_pair, v.n_lineages_target,
+           v.n_flank_brackets, v.n_shared_neighbors, v.neighbor_cosine, v.cooccur_frac, v.is_single_genus
+    FROM dpairs v INNER JOIN donors_real d ON v.partner_fam_id = d.fam_id
+    WHERE v.fam_id != v.partner_fam_id
     UNION ALL
-    SELECT p.fam_id, p.stratum, 'label_permuted' AS arm, p.is_non_homologous, dp.statement_kind, dp.statement,
-           p.partner_fam_id, p.pair_score, p.n_genera_min, p.n_families_tax_pair, p.n_phyla_pair, p.n_lineages_target,
-           p.n_flank_brackets, p.n_shared_neighbors, p.neighbor_cosine, p.cooccur_frac, p.is_single_genus
-    FROM dpairs p INNER JOIN donors_perm dp ON p.partner_fam_id = dp.fam_id
-    WHERE p.arm = 'real' AND p.fam_id != p.partner_fam_id
+    SELECT v.fam_id, v.stratum, 'label_permuted' AS arm, v.is_non_homologous, dp.statement_kind, dp.statement,
+           v.partner_fam_id, v.pair_score, v.pair_tier, v.n_genera_min, v.n_families_tax_pair, v.n_phyla_pair, v.n_lineages_target,
+           v.n_flank_brackets, v.n_shared_neighbors, v.neighbor_cosine, v.cooccur_frac, v.is_single_genus
+    FROM dpairs v INNER JOIN donors_perm dp ON v.partner_fam_id = dp.fam_id
+    WHERE v.arm = 'real' AND v.fam_id != v.partner_fam_id
 ),
 tot_part AS (
     SELECT fam_id, arm, is_non_homologous, statement_kind,
@@ -239,6 +239,9 @@ SELECT
     COUNT(DISTINCT v.partner_fam_id)::INTEGER AS n_supporting_partners,
     tp.n_labeled_partners,
     arg_max(v.partner_fam_id, v.pair_score) AS top_partner_fam_id,
+    arg_max(v.pair_tier, v.pair_score) AS top_partner_tier,
+    BOOL_OR(v.pair_tier = 'T1_STRONG_NONHOM_GE3GEN') AS has_t1_pair_partner,
+    BOOL_OR(v.pair_tier IN ('T1_STRONG_NONHOM_GE3GEN', 'T2_MODERATE_NONHOM_GE2GEN')) AS has_t12_pair_partner,
     list(v.partner_fam_id ORDER BY v.pair_score DESC)[:5] AS supporting_partner_fams,
     MAX(v.n_genera_min)::INTEGER AS n_genera,
     MAX(v.n_families_tax_pair)::INTEGER AS n_families_tax,
@@ -261,9 +264,9 @@ COPY (
         CASE
             WHEN NOT all_partners_non_homologous THEN 'HOMOLOGOUS_PARTNER_EXCLUDED_FROM_HEADLINE'
             WHEN is_single_genus THEN 'SINGLE_GENUS_EXCLUDED_FROM_HEADLINE'
-            WHEN n_genera >= 3 AND min_cooccur_frac <= 0.05 AND vote_frac >= 0.60 AND (n_supporting_partners >= 2 OR (max_flank_brackets >= 1 AND max_pair_score >= 0.70))
+            WHEN has_t1_pair_partner AND n_genera >= 3 AND min_cooccur_frac <= 0.05 AND vote_frac >= 0.50
             THEN 'T1_STRONG_NONHOM_GE3GEN'
-            WHEN n_genera >= 2 AND min_cooccur_frac <= 0.10 AND vote_frac >= 0.50 AND max_pair_score >= 0.55
+            WHEN n_genera >= 2 AND min_cooccur_frac <= 0.10 AND vote_frac >= 0.50 AND (has_t12_pair_partner OR n_supporting_partners >= 2)
             THEN 'T2_MODERATE_NONHOM_GE2GEN'
             ELSE 'T3_WEAK_NONHOM_GE2GEN'
         END AS tier,
@@ -388,12 +391,16 @@ COPY (
             for tr in all_tiers:
                 ok_t, tot_t = tr_stats[(sk, tr)]
                 ok_v, tot_v = va_stats[(sk, tr)]
-                if sk == "TRANSPORTER_SUBSTRATE" and tot_t < 20:
+                # Use own Laplace-smoothed dev_train error whenever tot_t > 0 (do NOT overwrite TRANSPORTER_SUBSTRATE with KO!)
+                if tot_t > 0:
+                    serr = round((tot_t - ok_t + 1.0) / (tot_t + 2.0), 4)
+                    fb_ko = False
+                elif sk == "TRANSPORTER_SUBSTRATE":
                     ko_ok, ko_n = tr_stats[("KO", tr)]
                     serr = round((ko_n - ko_ok + 1.0) / (ko_n + 2.0), 4)
                     fb_ko = True
                 else:
-                    serr = round((tot_t - ok_t + 1.0) / (tot_t + 2.0), 4)
+                    serr = 0.50
                     fb_ko = False
                 tier_err_pooled[(sk, tr)] = serr
                 tier_err_report[f"{sk}|{tr}"] = {
@@ -413,6 +420,10 @@ COPY (
                         ok_t, tot_t = tr_by_stratum[(sk, strat, tr)]
                         ok_v, tot_v = va_by_stratum[(sk, strat, tr)]
                         ok_tc, tot_tc = tctx_by_stratum[(sk, strat, tr)]
+                        # Strata E and R have ZERO dev labels -> emit empty (NULL in parquet, uncalibrated!)
+                        if strat in ("E", "R"):
+                            w.writerow([sk, strat, tr, ""])
+                            continue
                         if tot_t >= 20:
                             serr = round((tot_t - ok_t + 1.0) / (tot_t + 2.0), 4)
                             used_fb = False
@@ -446,7 +457,9 @@ SET memory_limit = '200GB';
 SET temp_directory = '{ddb_tmp}';
 
 CREATE TEMP TABLE ban_all AS SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet');
-CREATE TEMP TABLE tier_err AS SELECT * FROM read_csv('{err_rows_tsv}', delim='\t', header=true);
+CREATE TEMP TABLE tier_err AS
+SELECT statement_kind, stratum, tier, TRY_CAST(NULLIF(stated_error_dev, '') AS FLOAT) AS stated_error_dev
+FROM read_csv('{err_rows_tsv}', delim='\t', header=true, all_varchar=true);
 CREATE TEMP TABLE seq_base AS SELECT fam_id, top_v95_mf_go, n_v95_mf_ia2_ge50, v961_has_ec4 FROM read_parquet('{SHARED}/v95_seq_baseline_nonbanned.parquet');
 CREATE TEMP TABLE go_dag AS
 SELECT column0 AS child_go, column1 AS anc_go
@@ -463,7 +476,7 @@ COPY (
         f.vote_frac, f.min_cooccur_frac,
         LEAST(1.0, f.raw_score)::FLOAT AS score,
         f.tier,
-        COALESCE(te.stated_error_dev, 0.50)::FLOAT AS stated_error_dev,
+        te.stated_error_dev::FLOAT AS stated_error_dev,
         CASE WHEN b.fam_id IS NOT NULL THEN NULL
              WHEN sb.top_v95_mf_go IS NOT NULL THEN sb.top_v95_mf_go ELSE 'none' END AS seq_only_call,
         CASE WHEN b.fam_id IS NOT NULL THEN 'REDACTED_EVAL_SET'
