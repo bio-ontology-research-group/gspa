@@ -536,19 +536,15 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
         stmts_r = t_real["statement"].to_pylist()
         ngens_r = t_real["n_genera"].to_numpy(zero_copy_only=False)
 
-        # Sample 20,000 stratum-matched (E/F/G, matching targets_systems.tsv!) non-banned, non-system negative families!
-        # (Prevents E/F/G-vs-P degree shift that would bias the logistic calibrator if negatives came from 88%-P dev_clean_all!)
+        # Sample 20,000 degree-balanced non-banned, non-system negative families: 10,000 E/F/G + 10,000 P!
+        # (Covers BOTH core E/F/G targets_systems distribution AND low-degree P catalog distribution with zero bias!)
         fv_all = pq.read_table(SHARED / "fam_vocab_all_multi.parquet", columns=["fam_id"])["fam_id"].to_pylist()
-        dev_neg_pool = sorted([
-            f for f in fv_all
-            if f[0] in ("E", "F", "G") and f not in has_own_hit_fams and f not in sys_dev_set and f not in ban_all
-        ])
+        neg_efg = sorted([f for f in fv_all if f[0] in ("E", "F", "G") and f not in has_own_hit_fams and f not in sys_dev_set and f not in ban_all])
+        neg_p = sorted([f for f in fv_all if f[0] == "P" and f not in has_own_hit_fams and f not in sys_dev_set and f not in ban_all])
         del fv_all
         rng_d = np.random.default_rng(2026121103)
-        if len(dev_neg_pool) > 20000:
-            dev_neg_set = set(dev_neg_pool[i] for i in rng_d.choice(len(dev_neg_pool), size=20000, replace=False))
-        else:
-            dev_neg_set = set(dev_neg_pool)
+        dev_neg_set = set(neg_efg[i] for i in rng_d.choice(len(neg_efg), size=min(10000, len(neg_efg)), replace=False))
+        dev_neg_set |= set(neg_p[i] for i in rng_d.choice(len(neg_p), size=min(10000, len(neg_p)), replace=False))
 
         dev_eval_fams = sys_dev_set | dev_neg_set
         dev_row_idxs = [i for i, f in enumerate(fids_r) if f in dev_eval_fams]
