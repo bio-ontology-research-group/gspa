@@ -41,30 +41,38 @@ def main() -> None:
     del pt
     print(f"[S1 02b s{s:02d}] Loaded {len(want):,} query partner sets ({time.time()-t0:.1f}s)", flush=True)
 
-    # Stream DIAMOND blastp --ultra-sensitive -e 1e-3 stdout straight into Python!
-    # Put tmpdir strictly on local node RAM-backed /dev/shm (192 GB free, ZERO Lustre iops quota!)
+    # Process q_{s:02d}.faa in 15,000-query sub-batches so DIAMOND temp files in /dev/shm stay < 8 GB (never OOS!)
+    import shutil
     dmnd_tmp = Path(f"/dev/shm/dmnd_s{s:02d}_{os.getpid()}")
     dmnd_tmp.mkdir(parents=True, exist_ok=True)
-    try:
+    batch_faa = dmnd_tmp / "batch.faa"
+    BATCH_SEQS = 15000
+
+    best_hit: dict[tuple[str, str], tuple[float, float]] = {}  # (fam_a_id, fam_b_id) -> (min_evalue, max_pident)
+    n_streamed = 0
+    n_batches = 0
+
+    def run_batch(b_path: Path) -> None:
+        nonlocal n_streamed
+        b_tmp = dmnd_tmp / "tmp"
+        shutil.rmtree(b_tmp, ignore_errors=True)
+        b_tmp.mkdir(parents=True, exist_ok=True)
         cmd = [
             DIAMOND, "blastp",
-            "-q", str(q_faa),
+            "-q", str(b_path),
             "-d", str(dmnd_db),
             "--ultra-sensitive",
             "-e", "1e-3",
             "--max-target-seqs", "1000",
-            "--block-size", "2.0",
-            "--index-chunks", "1",
-            "--tmpdir", str(dmnd_tmp),
+            "--block-size", "0.5",
+            "--index-chunks", "2",
+            "--tmpdir", str(b_tmp),
             "--threads", "128",
             "--outfmt", "6", "qseqid", "sseqid", "evalue", "pident",
             "--quiet",
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=4 << 20)
         assert proc.stdout is not None
-
-        best_hit: dict[tuple[str, str], tuple[float, float]] = {}  # (fam_a_id, fam_b_id) -> (min_evalue, max_pident)
-        n_streamed = 0
         for line in proc.stdout:
             n_streamed += 1
             ps = line.rstrip("\n").split("\t")
@@ -80,12 +88,39 @@ def main() -> None:
             prev = best_hit.get(key)
             if prev is None or ev < prev[0] or (ev == prev[0] and pi > prev[1]):
                 best_hit[key] = (ev, pi)
-
         proc.stdout.close()
         rc = proc.wait()
         assert rc == 0, f"DIAMOND exited with code {rc}"
+        shutil.rmtree(b_tmp, ignore_errors=True)
+
+    try:
+        buf_lines: list[bytes] = []
+        n_in_buf = 0
+        with open(q_faa, "rb", buffering=16 << 20) as fin:
+            while True:
+                h = fin.readline()
+                if not h:
+                    break
+                seq = fin.readline()
+                if not h.startswith(b">") or not seq:
+                    continue
+                buf_lines.append(h)
+                buf_lines.append(seq)
+                n_in_buf += 1
+                if n_in_buf >= BATCH_SEQS:
+                    batch_faa.write_bytes(b"".join(buf_lines))
+                    n_batches += 1
+                    run_batch(batch_faa)
+                    if n_batches % 5 == 0:
+                        print(f"[S1 02b s{s:02d}] batch {n_batches} done: streamed={n_streamed:,}, matched={len(best_hit):,} ({time.time()-t0:.1f}s)", flush=True)
+                    buf_lines.clear()
+                    n_in_buf = 0
+        if n_in_buf > 0:
+            batch_faa.write_bytes(b"".join(buf_lines))
+            n_batches += 1
+            run_batch(batch_faa)
+            buf_lines.clear()
     finally:
-        import shutil
         shutil.rmtree(dmnd_tmp, ignore_errors=True)
 
     out_pq = OUT_DIR / f"dmnd_s{s:02d}.parquet"

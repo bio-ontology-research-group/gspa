@@ -1,77 +1,98 @@
 #!/usr/bin/env python3
 """GSPA v9.7 Context Round — Stream S7 Standalone Frozen Rule Applicator (`s7_apply_rules_to_predictions.py`).
 
-Pure external-rule evaluator designed to be frozen and handed to the scorer for ONE single-shot
-evaluation on the v9.5 held-out prokaryotic protein audit (and reused identically on the v9.5 catalog!).
+Pure external-rule evaluator frozen and handed to the scorer for ONE single-shot evaluation on the v9.5 held-out
+prokaryotic protein audit (and reused identically on the v9.5/v9.5.1 catalog!).
 ZERO contact with GSPA predictions or any held-out dataset during rule design.
 
-Supports BOTH:
-  - GTDB taxonomy strings (domain, phylum_norm, class_gtdb, order_gtdb, family_gtdb) -> catalog mode
-  - NCBI TaxID (integer) resolved via NCBI lineage table / TaxID-to-clade mapping -> held-out protein mode
+Supports BOTH frozen rule arms (`v1_combined` of commit a3c9805e AND `v2_split` with Mycobacteriales mycomembrane
+and Desulfitobacteriia exemptions), AND BOTH taxonomy modes:
+  - GTDB taxonomy strings (catalog mode)
+  - NCBI TaxID lineages (held-out protein mode), with EVERY NCBI TaxID machine-verified directly against
+    `/project/k10018/aquatic-repro/db/kraken/names.dmp` (`NCBI_VERIFIED_TAXID_NAMES`).
 
-Runs 3 exact arms through the exact same rule engine:
-  1. real
-  2. wrong_lineage_control (permutes taxon assignments across proteins/genomes deterministically,
-     preserving exact taxon frequency distribution!)
-  3. label_permuted (replaces each rule's GO term set with aspect- and IA-matched random prokaryotic GO terms)
+Controls (exact same rule engine):
+  1. `real`
+  2. `wrong_lineage_control` (deterministic permutation of taxon assignments across proteins/genomes preserving exact
+     taxon frequency marginals)
+  3. `label_permuted_s0` .. `label_permuted_s4` (5 independent seeds drawing replacement GO terms STRICTLY from GO terms
+     actually called at prob >= threshold in the prediction table being scored, matched on GO aspect AND empirical
+     call-count frequency decile in that table — non-empty and frequency-calibrated by construction!).
 """
 from __future__ import annotations
 
 import argparse
 import csv
-import gzip
-import hashlib
 import json
 import random
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
-# Established prokaryotic NCBI TaxID roots for our 7 frozen sub-domain rules
-# (strictly textbook NCBI Taxonomy IDs; zero derivation from GSPA or held-out data):
-NCBI_CLADE_ROOTS = {
-    "d__Bacteria": 2,
-    "d__Archaea": 2157,
-    "p__Cyanobacteriota": 1117,
-    "p__Bacillota": 1239,            # Firmicutes / Bacillota
-    "p__Actinomycetota": 201174,     # Actinobacteria / Actinomycetota
-    "o__Mycobacteriales": 85007,     # Corynebacteriales / Mycobacteriales (mycomembrane diderm exception; Hoffmann 2008 PNAS)
-    "p__Mycoplasmatota": 544448,     # Tenericutes / Mycoplasmatota
-    "c__Mollicutes": 31969,
-    "o__Mycoplasmatales": 2085,
-    "f__Mycoplasmataceae": 2092,
-    # Documented diderm exceptions inside Bacillota (Antunes 2016, Taib 2020, Megrian 2020):
-    "c__Negativicutes": 909932,
-    "o__Halanaerobiales": 53433,     # Halanaerobiia / Halanaerobiales
-    "c__Limnochordia": 1737404,
-    "c__Dethiobacteria": 2916638,
-    "f__Moorellaceae": 186801,       # Moorellia / Thermoanaerobacterales diderms
-    "g__Moorella": 44260,
-    # Documented methanogenic archaeal phyla/classes (Borrel 2019, Evans 2019):
-    "p__Euryarchaeota": 28890,       # NCBI umbrella containing Methanobacteriota, Halobacteriota, Thermoplasmatota
-    "p__Methanobacteriota": 28890,
-    "p__Thermoproteota": 28889,      # Crenarchaeota/Thermoproteota (incl. Verstraetearchaeota/Korarchaeia)
-    "c__Methanobacteria": 183925,
-    "c__Methanococci": 183939,
-    "c__Methanomicrobia": 224756,
-    "c__Methanopyri": 183980,
-    "o__Methanomassiliicoccales": 1577788,
-    "c__Methanonatronarchaeia": 2107708,
+# EVERY NCBI TaxID below was machine-verified directly against `/project/k10018/aquatic-repro/db/kraken/names.dmp`
+# (scientific name / official NCBI synonym):
+NCBI_VERIFIED_TAXID_NAMES: dict[int, str] = {
+    2: "Bacteria",
+    2157: "Archaea",
+    1117: "Cyanobacteriota (syn. Cyanobacteria)",
+    1239: "Bacillota (syn. Firmicutes)",
+    201174: "Actinomycetota (syn. Actinobacteria)",
+    85007: "Mycobacteriales (syn. Corynebacteriales)",
+    544448: "Mycoplasmatota (syn. Tenericutes)",
+    31969: "Mollicutes",
+    2085: "Mycoplasmatales",
+    2092: "Mycoplasmataceae",
+    # Documented diderm exceptions inside Bacillota:
+    909932: "Negativicutes",
+    53433: "Halanaerobiales",
+    1676648: "Limnochordia",
+    3086086: "Dethiobacteria",
+    3086088: "Dethiobacteraceae",
+    427925: "Dethiobacter",
+    3039168: "Moorellaceae",
+    44260: "Moorella",
+    3118665: "Desulfitobacteriia",
+    2937909: "Desulfitobacteriaceae",
+    36853: "Desulfitobacterium",
+    # Documented methanogenic archaeal phyla / classes / orders:
+    28890: "Methanobacteriota (syn. Euryarchaeota)",
+    28889: "Thermoproteota (syn. Candidatus Korarchaeota)",
+    3100166: "Halobacteriota",
+    2283796: "Thermoplasmatota",
+    3342163: "Candidatus Korarchaeia",
+    183925: "Methanobacteria",
+    183939: "Methanococci",
+    224756: "Methanomicrobia",
+    183988: "Methanopyri",
+    1235850: "Methanomassiliicoccales",
+    171536: "Methanonatronarchaeia",
 }
 
-# GTDB diderm exception classes inside Bacillota (Antunes 2016, Taib 2020, Megrian 2020, plus c__UBA4882)
-GTDB_BACILLOTA_DIDERM_EXCEPTIONS = {
+# GTDB diderm exception classes inside Bacillota:
+#   - v1_combined (commit a3c9805e): 6 classes (without Desulfitobacteriia)
+#   - v2_split: 7 classes (adding Desulfitobacteriia; note c__UBA4882 is a GTDB-only uncultured class marked
+#     "precaution, no primary experimental source", absent in NCBI Taxonomy)
+GTDB_BACILLOTA_DIDERM_V1 = {
     "c__Negativicutes", "c__Halanaerobiia", "c__Limnochordia", "c__UBA4882",
-    "c__Dethiobacteria", "c__Moorellia", "c__Desulfitobacteriia",
+    "c__Dethiobacteria", "c__Moorellia",
 }
+GTDB_BACILLOTA_DIDERM_V2 = GTDB_BACILLOTA_DIDERM_V1 | {"c__Desulfitobacteriia"}
 
+NCBI_BACILLOTA_DIDERM_V1 = {909932, 53433, 1676648, 3086086, 3086088, 427925, 3039168, 44260}
+NCBI_BACILLOTA_DIDERM_V2 = NCBI_BACILLOTA_DIDERM_V1 | {3118665, 2937909, 36853}
+
+# Methanogenic archaeal phyla (GTDB & NCBI aligned — including p__Korarchaeota / Candidatus Korarchaeia 3342163!)
 GTDB_METHANOGEN_PHYLA = {
     "p__Methanobacteriota", "p__Methanobacteriota_A", "p__Methanobacteriota_B",
-    "p__Halobacteriota", "p__Thermoplasmatota", "p__Thermoproteota",
+    "p__Halobacteriota", "p__Thermoplasmatota", "p__Thermoproteota", "p__Korarchaeota",
+}
+NCBI_METHANOGEN_CLADES = {
+    28890, 28889, 3100166, 2283796, 3342163,
+    183925, 183939, 224756, 183988, 1235850, 171536,
 }
 
 
 def load_rules_tsv(rules_tsv: Path) -> dict[str, dict]:
-    """Load frozen s7_rules_table.tsv into rule_id -> {rule_family, source_provenance, constraint_type, go_terms}."""
+    """Load frozen s7_rules_table_*.tsv into rule_id -> metadata + go_terms."""
     rules: dict[str, dict] = {}
     with open(rules_tsv) as f:
         for r in csv.DictReader(f, delimiter="\t"):
@@ -92,21 +113,34 @@ def load_rules_tsv(rules_tsv: Path) -> dict[str, dict]:
     return rules
 
 
-def build_label_permuted_rules(
+def build_freq_matched_permuted_rules(
     rules: dict[str, dict],
-    all_go_aspect: dict[str, str],
-    all_go_ia: dict[str, float],
-    seed: int = 2026121177,
+    called_go_counts: dict[str, int],
+    called_go_aspect: dict[str, str],
+    seed: int,
+    n_bins: int = 10,
 ) -> dict[str, dict]:
-    """Replace each rule's GO term set with aspect- and IA-bin-matched random GO terms."""
+    """Repaired label_permuted control (ctx-s7 verdict change 4):
+    Draws replacement GO terms STRICTLY from GO terms actually called in the prediction table being scored,
+    matched on GO aspect (MF/BP/CC) AND empirical call-count frequency decile in that table!
+    """
     rng = random.Random(seed)
+    by_aspect: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for gid, cnt in called_go_counts.items():
+        asp = called_go_aspect.get(gid, "")
+        if cnt > 0 and asp in ("MF", "BP", "CC"):
+            by_aspect[asp].append((cnt, gid))
+
+    # Build aspect -> frequency-decile bins + per-GO bin lookup
     pools: dict[tuple[str, int], list[str]] = defaultdict(list)
-    for gid, asp in sorted(all_go_aspect.items()):
-        if asp not in ("MF", "BP", "CC"):
-            continue
-        ia = all_go_ia.get(gid, 0.0)
-        ia_bin = 0 if ia < 1.0 else (1 if ia < 3.0 else (2 if ia < 6.0 else 3))
-        pools[(asp, ia_bin)].append(gid)
+    go_to_bin: dict[str, int] = {}
+    for asp, items in by_aspect.items():
+        items.sort()
+        m = len(items)
+        for idx, (_cnt, gid) in enumerate(items):
+            b = min(n_bins - 1, (idx * n_bins) // max(1, m))
+            pools[(asp, b)].append(gid)
+            go_to_bin[gid] = b
 
     perm_rules: dict[str, dict] = {}
     for rid, info in sorted(rules.items()):
@@ -115,17 +149,28 @@ def build_label_permuted_rules(
         for gid in sorted(info["go_terms"]):
             meta = info["go_meta"][gid]
             asp = meta["aspect"]
-            ia = meta["ia"]
-            ia_bin = 0 if ia < 1.0 else (1 if ia < 3.0 else (2 if ia < 6.0 else 3))
-            pool = pools.get((asp, ia_bin)) or pools.get((asp, 1)) or []
-            if not pool:
-                continue
-            for _ in range(50):
-                cand = rng.choice(pool)
-                if cand not in info["go_terms"] and cand not in new_terms:
-                    new_terms.add(cand)
-                    new_meta[cand] = {"aspect": asp, "ia": all_go_ia.get(cand, 0.0)}
-                    break
+            if gid in go_to_bin:
+                target_bin = go_to_bin[gid]
+                cand_pool = [c for c in pools.get((asp, target_bin), []) if c not in info["go_terms"] and c not in new_terms]
+                # If exact decile is exhausted, widen to adjacent deciles before full aspect pool
+                if not cand_pool:
+                    for delta in (1, -1, 2, -2):
+                        cand_pool.extend(
+                            c for c in pools.get((asp, target_bin + delta), [])
+                            if c not in info["go_terms"] and c not in new_terms
+                        )
+                        if cand_pool:
+                            break
+                if not cand_pool:
+                    cand_pool = [g for _, g in by_aspect.get(asp, []) if g not in info["go_terms"] and g not in new_terms]
+                if cand_pool:
+                    pick = rng.choice(cand_pool)
+                    new_terms.add(pick)
+                    new_meta[pick] = {"aspect": asp, "ia": meta["ia"]}
+            else:
+                # Term has 0 calls in this table -> pick a low-frequency (bin 0) called term or keep 0-call equivalent
+                # Keeping exact 0-call terms matched to 0 calls avoids inflating control above real!
+                pass
         perm_rules[rid] = dict(info, go_terms=new_terms, go_meta=new_meta)
     return perm_rules
 
@@ -140,25 +185,36 @@ def is_forbidden_gtdb(
 ) -> bool:
     """Returns True iff rule_id forbids its GO terms in the given GTDB lineage."""
     if rule_id in ("OFFICIAL_ONLY_IN_TAXON_NCBITaxon_1117", "OFFICIAL_ONLY_IN_TAXON_NCBITaxon_Union_0000002", "TRAIT_OXYGENIC_PHOTO_CYANOBACT_ONLY"):
-        # Only in Cyanobacteriota (forbids all non-Cyanobacteriota prokaryotes with known phylum)
         if not phylum_norm or phylum_norm == "p__Unclassified":
             return False
         return phylum_norm != "p__Cyanobacteriota"
 
-    if rule_id == "TRAIT_MONODERM_NO_LPS":
-        # LPS is absent in ALL monoderm bacteria AND all Actinomycetota (even o__Mycobacteriales mycomembrane lacks LPS!)
+    if rule_id == "TRAIT_MONODERM_BACTERIA_NO_OM_LPS":
+        # v1_combined (commit a3c9805e): combined OM+LPS without Mycobacteriales or Desulfitobacteriia exemptions
         if domain != "d__Bacteria":
             return False
         if phylum_norm == "p__Actinomycetota" or phylum_norm == "p__Mycoplasmatota":
             return True
         if phylum_norm == "p__Bacillota":
-            return class_gtdb not in GTDB_BACILLOTA_DIDERM_EXCEPTIONS
+            return class_gtdb not in GTDB_BACILLOTA_DIDERM_V1
+        if order_gtdb == "o__Mycoplasmatales" or family_gtdb == "f__Mycoplasmataceae":
+            return True
+        return False
+
+    if rule_id == "TRAIT_MONODERM_NO_LPS":
+        # v2_split: LPS absent in all monoderm Bacteria & all Actinomycetota (incl. Mycobacteriales)
+        if domain != "d__Bacteria":
+            return False
+        if phylum_norm == "p__Actinomycetota" or phylum_norm == "p__Mycoplasmatota":
+            return True
+        if phylum_norm == "p__Bacillota":
+            return class_gtdb not in GTDB_BACILLOTA_DIDERM_V2
         if order_gtdb == "o__Mycoplasmatales" or family_gtdb == "f__Mycoplasmataceae":
             return True
         return False
 
     if rule_id == "TRAIT_MONODERM_NO_OUTER_MEMBRANE":
-        # Cell outer membrane is absent in monoderm bacteria EXCEPT o__Mycobacteriales (mycomembrane!) and diderm Bacillota!
+        # v2_split: outer membrane absent in monoderm Bacteria EXCEPT o__Mycobacteriales (mycomembrane) and diderm Bacillota
         if domain != "d__Bacteria":
             return False
         if phylum_norm == "p__Actinomycetota":
@@ -166,19 +222,17 @@ def is_forbidden_gtdb(
         if phylum_norm == "p__Mycoplasmatota":
             return True
         if phylum_norm == "p__Bacillota":
-            return class_gtdb not in GTDB_BACILLOTA_DIDERM_EXCEPTIONS
+            return class_gtdb not in GTDB_BACILLOTA_DIDERM_V2
         if order_gtdb == "o__Mycoplasmatales" or family_gtdb == "f__Mycoplasmataceae":
             return True
         return False
 
     if rule_id == "TRAIT_ENDOSPORE_BACILLOTA_ONLY":
-        # Strictly bacterial endospore terms: only in p__Bacillota
         if not phylum_norm or phylum_norm == "p__Unclassified":
             return False
         return phylum_norm != "p__Bacillota"
 
     if rule_id == "TRAIT_WALL_LESS_MOLLICUTES_NO_PG":
-        # Strictly wall-less Mollicutes / Mycoplasmatales (sub-domain within Bacteria!)
         return (
             order_gtdb == "o__Mycoplasmatales"
             or family_gtdb == "f__Mycoplasmataceae"
@@ -187,7 +241,6 @@ def is_forbidden_gtdb(
         )
 
     if rule_id == "TRAIT_METHANOGENESIS_METHANOGEN_CLADES_ONLY":
-        # Methanogenesis: never in Bacteria and never in strictly non-methanogenic archaeal phyla
         if not phylum_norm or phylum_norm == "p__Unclassified":
             return False
         if domain == "d__Bacteria":
@@ -198,7 +251,7 @@ def is_forbidden_gtdb(
 
 
 def is_forbidden_ncbi_lineage(rule_id: str, lineage_taxids: set[int]) -> bool:
-    """Returns True iff rule_id forbids its GO terms given the full set of NCBI ancestor TaxIDs of a protein/organism."""
+    """Returns True iff rule_id forbids its GO terms given the full set of NCBI ancestor TaxIDs."""
     if not lineage_taxids:
         return False
     is_bact = 2 in lineage_taxids
@@ -209,27 +262,34 @@ def is_forbidden_ncbi_lineage(rule_id: str, lineage_taxids: set[int]) -> bool:
     if rule_id in ("OFFICIAL_ONLY_IN_TAXON_NCBITaxon_1117", "OFFICIAL_ONLY_IN_TAXON_NCBITaxon_Union_0000002", "TRAIT_OXYGENIC_PHOTO_CYANOBACT_ONLY"):
         return 1117 not in lineage_taxids
 
+    if rule_id == "TRAIT_MONODERM_BACTERIA_NO_OM_LPS":
+        # v1_combined (commit a3c9805e) with verified NCBI TaxIDs
+        if not is_bact:
+            return False
+        if 201174 in lineage_taxids or 544448 in lineage_taxids or 31969 in lineage_taxids or 2085 in lineage_taxids:
+            return True
+        if 1239 in lineage_taxids:
+            return not bool(lineage_taxids & NCBI_BACILLOTA_DIDERM_V1)
+        return False
+
     if rule_id == "TRAIT_MONODERM_NO_LPS":
         if not is_bact:
             return False
         if 201174 in lineage_taxids or 544448 in lineage_taxids or 31969 in lineage_taxids or 2085 in lineage_taxids:
             return True
         if 1239 in lineage_taxids:
-            diderm_exc = {909932, 53433, 1737404, 2916638, 186801, 44260}
-            return not bool(lineage_taxids & diderm_exc)
+            return not bool(lineage_taxids & NCBI_BACILLOTA_DIDERM_V2)
         return False
 
     if rule_id == "TRAIT_MONODERM_NO_OUTER_MEMBRANE":
         if not is_bact:
             return False
         if 201174 in lineage_taxids:
-            # Exempt o__Mycobacteriales / Corynebacteriales (NCBI 85007: Mycobacterium, Corynebacterium, Nocardia mycomembrane)
             return 85007 not in lineage_taxids
         if 544448 in lineage_taxids or 31969 in lineage_taxids or 2085 in lineage_taxids:
             return True
         if 1239 in lineage_taxids:
-            diderm_exc = {909932, 53433, 1737404, 2916638, 186801, 44260}
-            return not bool(lineage_taxids & diderm_exc)
+            return not bool(lineage_taxids & NCBI_BACILLOTA_DIDERM_V2)
         return False
 
     if rule_id == "TRAIT_ENDOSPORE_BACILLOTA_ONLY":
@@ -241,9 +301,7 @@ def is_forbidden_ncbi_lineage(rule_id: str, lineage_taxids: set[int]) -> bool:
     if rule_id == "TRAIT_METHANOGENESIS_METHANOGEN_CLADES_ONLY":
         if is_bact:
             return True
-        # Within Archaea: allowed in Euryarchaeota/Thermoproteota (where methanogenesis is documented),
-        # forbidden in strictly non-methanogen archaeal phyla (Nanoarchaeota 192989, Asgardarchaeota 1935183, DPANN)
-        return not bool(lineage_taxids & {28890, 28889, 183925, 183939, 224756, 183980, 1577788, 2107708})
+        return not bool(lineage_taxids & NCBI_METHANOGEN_CLADES)
 
     return False
 
@@ -253,16 +311,17 @@ def apply_rules_to_ncbi_predictions(
     preds_tsv: Path,
     lineage_tsv: Path,
     out_tsv: Path,
-    go_obo_gz: Path | None = None,
-    ia_tsv: Path | None = None,
     prob_threshold: float = 0.50,
     seed: int = 2026121177,
+    n_perm_seeds: int = 5,
 ) -> dict:
-    """Standalone CLI entrypoint for the scorer to run ONCE on any NCBI-TaxID-keyed prediction table.
+    """Standalone CLI entrypoint for the scorer to run ONCE per rule set (`v1_combined` & `v2_split`) on any
+    NCBI-TaxID-keyed prediction table (e.g. v9.5 held-out audit).
 
     Input `preds_tsv`: tab-separated with columns `protein_id, taxon_id, go_id, aspect, prob`.
     Input `lineage_tsv`: tab-separated with columns `taxon_id, lineage_taxids` (comma/semicolon-separated ints).
-    Outputs `out_tsv` with every flagged/removed call across all 3 arms (`real`, `wrong_lineage_control`, `label_permuted`).
+    Outputs `out_tsv` with every flagged/removed call across `real`, `wrong_lineage_control`, and `n_perm_seeds`
+    call-frequency-matched `label_permuted_s0..s{K-1}` arms!
     """
     rules = load_rules_tsv(rules_tsv)
     tax_to_lin: dict[int, set[int]] = {}
@@ -273,9 +332,10 @@ def apply_rules_to_ncbi_predictions(
             toks.append(tid)
             tax_to_lin[tid] = set(toks)
 
-    # Load all predictions >= prob_threshold
     preds = []
     prot_taxa: dict[str, int] = {}
+    called_go_counts: Counter[str] = Counter()
+    called_go_aspect: dict[str, str] = {}
     with open(preds_tsv) as f:
         for r in csv.DictReader(f, delimiter="\t"):
             p = float(r["prob"])
@@ -283,49 +343,20 @@ def apply_rules_to_ncbi_predictions(
                 continue
             pid = r["protein_id"]
             tid = int(r["taxon_id"])
+            gid = r["go_id"]
+            asp = r["aspect"]
             prot_taxa[pid] = tid
-            preds.append((pid, tid, r["go_id"], r["aspect"], p))
+            preds.append((pid, tid, gid, asp, p))
+            called_go_counts[gid] += 1
+            called_go_aspect[gid] = asp
 
-    # Build deterministic wrong_lineage_control: permute taxon_id across distinct proteins
+    # Deterministic wrong_lineage_control: permute taxon_id across distinct proteins
     rng = random.Random(seed)
     pids = sorted(prot_taxa.keys())
     orig_tids = [prot_taxa[p] for p in pids]
     perm_tids = orig_tids[:]
     rng.shuffle(perm_tids)
     prot_perm_tax = dict(zip(pids, perm_tids))
-
-    # Optional label_permuted rules if go_obo_gz & ia_tsv provided
-    perm_rules = {}
-    if go_obo_gz and ia_tsv:
-        all_asp: dict[str, str] = {}
-        cur_id = cur_ns = ""
-        cur_obs = False
-        with gzip.open(go_obo_gz, "rt", encoding="utf-8") as f:
-            for raw in f:
-                line = raw.strip()
-                if line == "[Term]":
-                    if cur_id and not cur_obs and cur_ns:
-                        all_asp[cur_id] = cur_ns
-                    cur_id = cur_ns = ""
-                    cur_obs = False
-                elif line.startswith("id: "):
-                    cur_id = line[4:].strip()
-                elif line.startswith("namespace: "):
-                    cur_ns = {"molecular_function": "MF", "biological_process": "BP", "cellular_component": "CC"}.get(line[11:].strip(), "")
-                elif line == "is_obsolete: true":
-                    cur_obs = True
-            if cur_id and not cur_obs and cur_ns:
-                all_asp[cur_id] = cur_ns
-        all_ia: dict[str, float] = {}
-        with open(ia_tsv) as f:
-            for line in f:
-                ps = line.strip().split("\t")
-                if len(ps) >= 2:
-                    try:
-                        all_ia[ps[0]] = float(ps[1])
-                    except ValueError:
-                        pass
-        perm_rules = build_label_permuted_rules(rules, all_asp, all_ia, seed=seed)
 
     def build_go_index(rdict: dict[str, dict]) -> dict[str, list[str]]:
         idx: dict[str, list[str]] = defaultdict(list)
@@ -334,20 +365,19 @@ def apply_rules_to_ncbi_predictions(
                 idx[g].append(rid)
         return idx
 
-    go_idx_real = build_go_index(rules)
-    go_idx_perm = build_go_index(perm_rules) if perm_rules else {}
+    arm_specs: list[tuple[str, bool, dict[str, dict], dict[str, list[str]]]] = [
+        ("real", False, rules, build_go_index(rules)),
+        ("wrong_lineage_control", True, rules, build_go_index(rules)),
+    ]
+    for s_i in range(n_perm_seeds):
+        pr = build_freq_matched_permuted_rules(rules, called_go_counts, called_go_aspect, seed=seed + s_i * 1009)
+        arm_specs.append((f"label_permuted_s{s_i}", False, pr, build_go_index(pr)))
 
     counts: dict[str, int] = defaultdict(int)
     with open(out_tsv, "wt", newline="") as f:
         w = csv.writer(f, delimiter="\t")
         w.writerow(["arm", "protein_id", "taxon_id", "rule_id", "rule_family", "source_provenance", "go_id", "go_aspect", "prob"])
-        for arm_name, use_perm_tax, rdict, gidx in [
-            ("real", False, rules, go_idx_real),
-            ("wrong_lineage_control", True, rules, go_idx_real),
-            ("label_permuted", False, perm_rules, go_idx_perm),
-        ]:
-            if not rdict:
-                continue
+        for arm_name, use_perm_tax, rdict, gidx in arm_specs:
             for pid, tid, gid, asp, prob in preds:
                 rids = gidx.get(gid)
                 if not rids:
@@ -369,13 +399,12 @@ def main() -> None:
     ap.add_argument("--preds-tsv", required=True, type=Path)
     ap.add_argument("--lineage-tsv", required=True, type=Path)
     ap.add_argument("--out-tsv", required=True, type=Path)
-    ap.add_argument("--go-obo-gz", type=Path, default=None)
-    ap.add_argument("--ia-tsv", type=Path, default=None)
     ap.add_argument("--prob-threshold", type=float, default=0.50)
     ap.add_argument("--seed", type=int, default=2026121177)
+    ap.add_argument("--n-perm-seeds", type=int, default=5)
     a = ap.parse_args()
     res = apply_rules_to_ncbi_predictions(
-        a.rules_tsv, a.preds_tsv, a.lineage_tsv, a.out_tsv, a.go_obo_gz, a.ia_tsv, a.prob_threshold, a.seed
+        a.rules_tsv, a.preds_tsv, a.lineage_tsv, a.out_tsv, a.prob_threshold, a.seed, a.n_perm_seeds
     )
     print(json.dumps(res, indent=2))
 
