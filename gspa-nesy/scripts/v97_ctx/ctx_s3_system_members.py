@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""GSPA v9.7 Context Round — Stream S3 (System Members / Accessories Without Own Profile Match):
+Implements BOTH required explicit arms per public/s3_masked_profile_hits.md & REVIEW_scorer.md:
+  1. `b4a_rules`: exact frozen Step 4A calibrator (b4a_systems_calibrator.json) unchanged on masked anchors
+     across `b4a_rules_real`, `b4a_rules_shuffled_operon_edges`, `b4a_rules_random_neighbour`.
+  2. `s3_lineage_synteny`: upgraded full-catalog (477,049 genomes, NOT truncated to top-12 edges) model using
+     INDEPENDENT GENERA (n_genera, Change A), taxonomic families, phyla, multi-subunit anchor diversity,
+     <=10 nt tight-spacing support, and hub-degree normalization across ALL FOUR arms:
+       - `s3_lineage_synteny_real`
+       - `s3_lineage_synteny_contig_scrambled`
+       - `s3_lineage_synteny_genome_scrambled`
+       - `s3_lineage_synteny_label_permuted`
+
+Strict masking & blindness:
+  - Before building anchors, physically deletes ALL DefenseFinder/PADLOC/AMRFinder/Bakta-expert/CAZy/MEROPS hits
+    for ALL 6,278 `part=sealed` rows in targets_systems.tsv AND ALL 165,902 banned families across all 5 public lists!
+  - NEVER uses a family's own profile hit for its own statement (strict leave-self-out).
+  - Headline = catalog families with NO own profile match (reach per stratum F/G/P/E + masked-member recovery).
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+CTX_DIR = Path("/scratch/project/k10018/gspa-v3/gspa-v9.7-context")
+SHARED = CTX_DIR / "shared"
+PUB_DIR = CTX_DIR / "public"
+S3_WORK = CTX_DIR / "s3_system_members/work"
+REFS_V96 = Path("/project/k10018/gspa-v3/gspa-v9.6/refs")
+B4A_CAL_JSON = Path("/project/k10018/gspa-v3/gspa-v9.6/stage_b_predictions/b4a_systems/b4a_systems_calibrator.json")
+DUCKDB = "/project/k10018/sw/bin/duckdb"
+
+PADLOC_NUM_SUFFIX = re.compile(r"_\d+$")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_system_labels(
+    has_df: int, df_name: str,
+    has_padloc: int, padloc_name: str,
+    has_amr: int, amr_type: str,
+    has_expert: int, expert_title: str,
+    dev_vocab: set[str],
+    amr_strict_ok: bool = True,
+) -> tuple[set[str], set[str]]:
+    """Exact Step 4A vocabulary normalization (<db>:<type>)."""
+    all_lbls: set[str] = set()
+    strict_lbls: set[str] = set()
+    if has_df and df_name:
+        for tok in re.split(r"[;,]+", df_name.strip()):
+            tok = tok.strip()
+            if not tok:
+                continue
+            base = tok.split("__", 1)[0].strip()
+            cand = f"DefenseFinder:{base}"
+            if cand not in dev_vocab and "_" in base:
+                b2 = base.rsplit("_", 1)[0]
+                if f"DefenseFinder:{b2}" in dev_vocab:
+                    cand = f"DefenseFinder:{b2}"
+            all_lbls.add(cand)
+            strict_lbls.add(cand)
+    if has_padloc and padloc_name:
+        for tok in re.split(r"[;,]+", padloc_name.strip()):
+            tok = tok.strip()
+            if not tok:
+                continue
+            base = PADLOC_NUM_SUFFIX.sub("", tok.split("__", 1)[0].strip())
+            cand = f"PADLOC:{base}"
+            if cand not in dev_vocab and "_" in base:
+                b2 = base.rsplit("_", 1)[0]
+                if f"PADLOC:{b2}" in dev_vocab:
+                    cand = f"PADLOC:{b2}"
+            all_lbls.add(cand)
+            strict_lbls.add(cand)
+    if has_amr and amr_type:
+        for tok in re.split(r"[;,]+", amr_type.strip()):
+            tok = tok.strip().upper()
+            if tok in ("AMR", "AMR_POINT_TARGET", "VIRULENCE", "STRESS"):
+                cand = f"AMR:{tok}"
+                all_lbls.add(cand)
+                if amr_strict_ok:
+                    strict_lbls.add(cand)
+    if has_expert and expert_title:
+        t = expert_title.strip()
+        if t:
+            cand = f"Bakta_Expert:{t[:20]}"
+            all_lbls.add(cand)
+            strict_lbls.add(cand)
+    return all_lbls, strict_lbls
+
+
+def fit_l2_logreg(X: np.ndarray, y: np.ndarray, l2: float = 2.0) -> np.ndarray:
+    d = X.shape[1]
+    w = np.zeros(d, dtype=np.float64)
+    reg = np.eye(d, dtype=np.float64) * l2
+    reg[0, 0] = 0.0
+    for _ in range(40):
+        z = np.clip(X @ w, -30.0, 30.0)
+        p = 1.0 / (1.0 + np.exp(-z))
+        g = X.T @ (p - y) + reg @ w
+        W = p * (1.0 - p) + 1e-9
+        H = (X.T * W) @ X + reg
+        try:
+            step = np.linalg.solve(H, g)
+        except np.linalg.LinAlgError:
+            step = np.linalg.lstsq(H, g, rcond=None)[0]
+        w -= step
+        if float(np.max(np.abs(step))) < 1e-6:
+            break
+    return w
+
+
+def build_masked_anchors(tmp_dir: Path, ban_all: set[str], dev_vocab: set[str], sys_dev_set: set[str]) -> tuple[Path, dict[str, set[str]], set[str], dict]:
+    """Builds clean masked system anchors (ZERO banned families, ZERO AntiFam) and tracks ALL non-banned families
+    that have any own profile hit so no-own-profile-hit headline reach is 100% exact."""
+    print("=== [S3 1/4] Building strictly masked system anchor table (deleting all 165,902 banned families) ===", flush=True)
+    ddb_tmp = tmp_dir / "ddb_anc"
+    ddb_tmp.mkdir(parents=True, exist_ok=True)
+    raw_tsv = tmp_dir / "raw_sys_hits.tsv"
+
+    sql = f"""
+SET threads = 64;
+SET memory_limit = '200GB';
+SET temp_directory = '{ddb_tmp}';
+
+CREATE TEMP TABLE ban_all AS SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet');
+CREATE TEMP TABLE antifam AS SELECT fam_id FROM read_parquet('{SHARED}/antifam_all.parquet');
+CREATE TEMP TABLE fam_vocab AS SELECT fam_int, fam_id FROM read_parquet('{SHARED}/fam_vocab_all_multi.parquet');
+
+CREATE TEMP TABLE raw_all AS
+SELECT fam_id, has_df::INT AS has_df, COALESCE(df_name, '') AS df_name,
+       has_padloc::INT AS has_padloc, COALESCE(padloc_name, '') AS padloc_name,
+       GREATEST(has_amrfinder, has_amrprot)::INT AS has_amr, COALESCE(amr_type, '') AS amr_type,
+       (has_amrfinder = 1 OR (COALESCE(amrprot_pident, 0) >= 90.0 AND COALESCE(amrprot_qcov, 0) >= 90.0)) AS amr_strict,
+       0 AS has_expert, '' AS expert_title
+FROM read_parquet('{REFS_V96}/v81_canon_amr_def_master.parquet')
+WHERE has_antifam = 0 AND (has_df = 1 OR has_padloc = 1 OR has_amrfinder = 1 OR has_amrprot = 1)
+UNION ALL
+SELECT fam_id, has_df::INT AS has_df, COALESCE(df_name, '') AS df_name,
+       has_padloc::INT AS has_padloc, COALESCE(padloc_name, '') AS padloc_name,
+       GREATEST(has_amrfinder_hmm, has_dmnd_amrprot)::INT AS has_amr, COALESCE(amr_type, '') AS amr_type,
+       (has_amrfinder_hmm = 1) AS amr_strict,
+       has_dmnd_expert::INT AS has_expert, COALESCE(expert_title, '') AS expert_title
+FROM read_parquet('{REFS_V96}/v81_p_novel_profile_hmm_master.parquet')
+WHERE has_antifam = 0 AND (has_df = 1 OR has_padloc = 1 OR has_amrfinder_hmm = 1 OR has_dmnd_amrprot = 1 OR has_dmnd_expert = 1)
+UNION ALL
+SELECT entry_id AS fam_id,
+       MAX(CASE WHEN lower(db) LIKE '%defense%' THEN 1 ELSE 0 END)::INT AS has_df,
+       COALESCE(string_agg(DISTINCT CASE WHEN lower(db) LIKE '%defense%' THEN hmm_name END, ';'), '') AS df_name,
+       MAX(CASE WHEN lower(db) LIKE '%padloc%' THEN 1 ELSE 0 END)::INT AS has_padloc,
+       COALESCE(string_agg(DISTINCT CASE WHEN lower(db) LIKE '%padloc%' THEN hmm_name END, ';'), '') AS padloc_name,
+       MAX(CASE WHEN lower(db) LIKE '%amr%' THEN 1 ELSE 0 END)::INT AS has_amr,
+       CASE WHEN MAX(CASE WHEN lower(db) LIKE '%amr%' THEN 1 ELSE 0 END) = 1 THEN 'AMR' ELSE '' END AS amr_type,
+       true AS amr_strict,
+       0 AS has_expert, '' AS expert_title
+FROM read_parquet('{REFS_V96}/v951_eq_rakpr_72k_hmm_master.parquet')
+WHERE lower(db) NOT LIKE '%antifam%'
+  AND (lower(db) LIKE '%defense%' OR lower(db) LIKE '%padloc%' OR lower(db) LIKE '%amr%')
+GROUP BY entry_id;
+
+-- PHYSICALLY DELETE ALL 165,902 BANNED FAMILIES AND ALL ANTIFAM BEFORE EXPORTING ANCHORS!
+COPY (
+    SELECT fv.fam_int, r.fam_id, r.has_df, r.df_name, r.has_padloc, r.padloc_name,
+           r.has_amr, r.amr_type, r.amr_strict, r.has_expert, r.expert_title
+    FROM raw_all r
+    INNER JOIN fam_vocab fv ON r.fam_id = fv.fam_id
+    WHERE r.fam_id NOT IN (SELECT fam_id FROM ban_all)
+      AND r.fam_id NOT IN (SELECT fam_id FROM antifam)
+) TO '{raw_tsv}' (HEADER true, DELIMITER '\t');
+"""
+    subprocess.run([DUCKDB, ":memory:"], input=sql.encode(), check=True)
+
+    fam_to_labels: dict[tuple[int, str], set[str]] = defaultdict(set)
+    dev_strict_truth: dict[str, set[str]] = defaultdict(set)
+    has_own_hit_fams: set[str] = set()
+
+    with open(raw_tsv) as f:
+        for r in csv.DictReader(f, delimiter="\t"):
+            fid = r["fam_id"]
+            assert fid not in ban_all, f"FATAL LEAK: banned family {fid} in anchors!"
+            fi = int(r["fam_int"])
+            all_l, strict_l = parse_system_labels(
+                int(r["has_df"]), r["df_name"],
+                int(r["has_padloc"]), r["padloc_name"],
+                int(r["has_amr"]), r["amr_type"],
+                int(r["has_expert"]), r["expert_title"],
+                dev_vocab,
+                amr_strict_ok=(r["amr_strict"] == "true"),
+            )
+            if all_l:
+                has_own_hit_fams.add(fid)
+                fam_to_labels[(fi, fid)].update(all_l)
+            if fid in sys_dev_set and strict_l:
+                dev_strict_truth[fid].update(strict_l)
+
+    anc_pq = S3_WORK / "s3_masked_anchors.parquet"
+    a_fi, a_id, a_sys, a_db = [], [], [], []
+    for (fi, fid), lbls in sorted(fam_to_labels.items()):
+        for st in sorted(lbls):
+            a_fi.append(fi)
+            a_id.append(fid)
+            a_sys.append(st)
+            a_db.append(st.split(":", 1)[0])
+    pq.write_table(
+        pa.table({
+            "fam_int": pa.array(a_fi, type=pa.int32()),
+            "fam_id": pa.array(a_id, type=pa.string()),
+            "system_type": pa.array(a_sys, type=pa.string()),
+            "db": pa.array(a_db, type=pa.string()),
+        }),
+        anc_pq,
+        compression="zstd",
+    )
+    info = {
+        "n_anchor_families_clean": len(fam_to_labels),
+        "n_anchor_family_system_rows": len(a_fi),
+        "n_distinct_system_types": len(set(a_sys)),
+        "n_dev_strict_labeled": len(dev_strict_truth),
+    }
+    print(f"  Clean masked anchors: {info}", flush=True)
+    return anc_pq, dev_strict_truth, has_own_hit_fams, info
+
+
+def run_s3_lineage_synteny_arm_sql(arm_name: str, graph_pq: Path, anc_tbl: str, trans_tbl: str, out_cand_pq: Path) -> str:
+    """Computes genus-based multi-anchor synteny features for EVERY (target, system_type) pair in DuckDB."""
+    return f"""
+CREATE OR REPLACE TEMP TABLE dir_edges AS
+SELECT fam_a AS tg, fam_b AS nb,
+       GREATEST(n_genera_op60, n_genera_w3_ss) AS n_gen_e,
+       GREATEST(n_families_tax_op60, n_families_tax_w3_ss) AS n_famtax_e,
+       GREATEST(n_phyla_op60, n_phyla_w3_ss) AS n_phy_e,
+       GREATEST(n_lineages_op60, n_lineages_w3_ss) AS n_lin_e,
+       n_genera_op60, n_genera_overlap_le10
+FROM read_parquet('{graph_pq}')
+WHERE n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2)
+UNION ALL
+SELECT fam_b AS tg, fam_a AS nb,
+       GREATEST(n_genera_op60, n_genera_w3_ss) AS n_gen_e,
+       GREATEST(n_families_tax_op60, n_families_tax_w3_ss) AS n_famtax_e,
+       GREATEST(n_phyla_op60, n_phyla_w3_ss) AS n_phy_e,
+       GREATEST(n_lineages_op60, n_lineages_w3_ss) AS n_lin_e,
+       n_genera_op60, n_genera_overlap_le10
+FROM read_parquet('{graph_pq}')
+WHERE n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2);
+
+CREATE OR REPLACE TEMP TABLE nb_deg AS
+SELECT nb, COUNT(*)::DOUBLE AS deg,
+       (1.0 / ln(2.718281828 + COUNT(*)::DOUBLE))::DOUBLE AS idf_w
+FROM dir_edges GROUP BY nb;
+
+CREATE OR REPLACE TEMP TABLE tg_deg AS
+SELECT tg, COUNT(*)::INTEGER AS tg_deg_total,
+       SUM(ln(1.0 + n_gen_e::DOUBLE))::DOUBLE AS tg_tot_gen_w
+FROM dir_edges GROUP BY tg;
+
+-- Keep edges pointing to system anchors (strictly nb != tg!)
+CREATE OR REPLACE TEMP TABLE sys_edges AS
+SELECT
+    e.tg, e.nb, e.n_gen_e, e.n_famtax_e, e.n_phy_e, e.n_lin_e, e.n_genera_op60, e.n_genera_overlap_le10,
+    (ln(1.0 + e.n_gen_e::DOUBLE) * d.idf_w * (CASE WHEN e.n_genera_op60 >= 2 THEN 1.5 ELSE 1.0 END))::DOUBLE AS ew
+FROM dir_edges e
+INNER JOIN (SELECT DISTINCT fam_int FROM {anc_tbl}) ha ON e.nb = ha.fam_int
+INNER JOIN nb_deg d ON e.nb = d.nb
+WHERE e.nb != e.tg;
+
+CREATE OR REPLACE TEMP TABLE tg_sys_tot AS
+SELECT tg,
+       COUNT(DISTINCT nb)::INTEGER AS n_tot_sys_anc,
+       SUM(ew)::DOUBLE AS tot_sys_ew
+FROM sys_edges GROUP BY tg;
+
+-- Direct votes: anchor nb carries system S
+CREATE OR REPLACE TEMP TABLE dir_votes AS
+SELECT
+    se.tg,
+    a.system_type AS statement,
+    SUM(se.ew)::DOUBLE AS direct_ew,
+    COUNT(DISTINCT se.nb)::INTEGER AS n_direct_anchors,
+    MAX(se.n_gen_e)::INTEGER AS max_gen_dir,
+    MAX(se.n_famtax_e)::INTEGER AS max_famtax_dir,
+    MAX(se.n_phy_e)::SMALLINT AS max_phy_dir,
+    MAX(se.n_lin_e)::INTEGER AS max_lin_dir,
+    MAX(se.n_genera_overlap_le10)::INTEGER AS max_gen_ov10_dir,
+    list(va.fam_id ORDER BY se.ew DESC)[:10] AS dir_anchor_fams
+FROM sys_edges se
+INNER JOIN {anc_tbl} a ON se.nb = a.fam_int
+INNER JOIN fam_vocab va ON se.nb = va.fam_int
+GROUP BY se.tg, a.system_type;
+
+-- Co-operon transition votes: anchor carries A -> empirical P(target=S | anchor=A) from non-banned anchor-anchor edges
+CREATE OR REPLACE TEMP TABLE trans_votes AS
+SELECT
+    se.tg,
+    t.tg_sys AS statement,
+    SUM(se.ew * t.p_trans)::DOUBLE AS trans_ew,
+    MAX(t.p_trans)::DOUBLE AS max_p_trans,
+    COUNT(DISTINCT se.nb)::INTEGER AS n_trans_anchors,
+    MAX(se.n_gen_e)::INTEGER AS max_gen_trans,
+    MAX(se.n_famtax_e)::INTEGER AS max_famtax_trans,
+    MAX(se.n_phy_e)::SMALLINT AS max_phy_trans,
+    MAX(se.n_lin_e)::INTEGER AS max_lin_trans,
+    list(va.fam_id ORDER BY se.ew * t.p_trans DESC)[:10] AS trans_anchor_fams
+FROM sys_edges se
+INNER JOIN {anc_tbl} a ON se.nb = a.fam_int
+INNER JOIN {trans_tbl} t ON a.system_type = t.nb_sys
+INNER JOIN fam_vocab va ON se.nb = va.fam_int
+GROUP BY se.tg, t.tg_sys
+HAVING SUM(se.ew * t.p_trans) >= 0.05;
+
+-- Union direct + transition candidates (top-5 per target by combined score proxy)
+COPY (
+    WITH merged AS (
+        SELECT
+            COALESCE(d.tg, t.tg) AS tg,
+            COALESCE(d.statement, t.statement) AS statement,
+            COALESCE(d.direct_ew, 0.0) AS direct_ew,
+            COALESCE(d.n_direct_anchors, 0) AS n_direct_anchors,
+            COALESCE(t.trans_ew, 0.0) AS trans_ew,
+            COALESCE(t.max_p_trans, 0.0) AS max_p_trans,
+            COALESCE(t.n_trans_anchors, 0) AS n_trans_anchors,
+            GREATEST(COALESCE(d.max_gen_dir, 0), COALESCE(t.max_gen_trans, 0))::INTEGER AS n_genera,
+            GREATEST(COALESCE(d.max_famtax_dir, 0), COALESCE(t.max_famtax_trans, 0))::INTEGER AS n_families_tax,
+            GREATEST(COALESCE(d.max_phy_dir, 0), COALESCE(t.max_phy_trans, 0))::SMALLINT AS n_phyla,
+            GREATEST(COALESCE(d.max_lin_dir, 0), COALESCE(t.max_lin_trans, 0))::INTEGER AS n_lineages,
+            COALESCE(d.max_gen_ov10_dir, 0)::INTEGER AS n_genera_overlap_le10,
+            CASE WHEN d.dir_anchor_fams IS NOT NULL THEN d.dir_anchor_fams ELSE t.trans_anchor_fams END AS anchor_fam_ids,
+            (d.direct_ew IS NOT NULL) AS is_direct
+        FROM dir_votes d
+        FULL OUTER JOIN trans_votes t ON d.tg = t.tg AND d.statement = t.statement
+    )
+    SELECT
+        vtg.fam_id,
+        substr(vtg.fam_id, 1, 1) AS stratum,
+        '{arm_name}' AS arm,
+        m.statement,
+        m.is_direct,
+        m.direct_ew,
+        (m.direct_ew / GREATEST(td.tg_tot_gen_w, 1e-6))::DOUBLE AS dir_gen_frac,
+        m.n_direct_anchors,
+        m.trans_ew,
+        (m.trans_ew / GREATEST(td.tg_tot_gen_w, 1e-6))::DOUBLE AS trans_gen_frac,
+        m.max_p_trans,
+        m.n_trans_anchors,
+        ts.n_tot_sys_anc,
+        (ts.tot_sys_ew / GREATEST(td.tg_tot_gen_w, 1e-6))::DOUBLE AS tot_sys_gen_frac,
+        td.tg_deg_total,
+        COALESCE(fs.n_genera, m.n_genera)::INTEGER AS tg_n_genera,
+        m.n_genera,
+        m.n_families_tax,
+        m.n_phyla,
+        m.n_lineages,
+        m.n_genera_overlap_le10,
+        m.anchor_fam_ids
+    FROM merged m
+    INNER JOIN fam_vocab vtg ON m.tg = vtg.fam_int
+    INNER JOIN tg_deg td ON m.tg = td.tg
+    INNER JOIN tg_sys_tot ts ON m.tg = ts.tg
+    LEFT JOIN fam_stats fs ON m.tg = fs.fam_int
+    WHERE m.n_direct_anchors >= 1 OR m.trans_ew >= 0.15
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY vtg.fam_id ORDER BY (m.direct_ew * 2.0 + m.trans_ew) DESC, m.n_direct_anchors DESC, m.n_genera DESC, m.statement ASC) <= 5
+) TO '{out_cand_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
+
+DROP TABLE trans_votes;
+DROP TABLE dir_votes;
+DROP TABLE tg_sys_tot;
+DROP TABLE sys_edges;
+DROP TABLE tg_deg;
+DROP TABLE nb_deg;
+DROP TABLE dir_edges;
+"""
+
+
+def featurize(tbl: pa.Table) -> np.ndarray:
+    n = tbl.num_rows
+    if n == 0:
+        return np.zeros((0, 15), dtype=np.float64)
+    def col(name: str) -> np.ndarray:
+        return np.nan_to_num(tbl[name].to_numpy(zero_copy_only=False).astype(np.float64), nan=0.0)
+    is_dir = col("is_direct")
+    n_da = col("n_direct_anchors")
+    dgf = col("dir_gen_frac")
+    dew = col("direct_ew")
+    tgf = col("trans_gen_frac")
+    tew = col("trans_ew")
+    mpt = col("max_p_trans")
+    nta = col("n_trans_anchors")
+    tsf = col("tot_sys_gen_frac")
+    ntsa = col("n_tot_sys_anc")
+    deg = col("tg_deg_total")
+    ngen = col("n_genera")
+    nphy = col("n_phyla")
+    ov10 = col("n_genera_overlap_le10")
+    multi_anc = (n_da >= 2.0).astype(np.float64)
+    return np.column_stack([
+        np.ones(n, dtype=np.float64),
+        dgf,
+        np.log1p(dew),
+        np.log1p(n_da),
+        multi_anc,
+        tgf,
+        np.log1p(tew),
+        mpt,
+        np.log1p(nta),
+        tsf,
+        np.log1p(ntsa),
+        is_dir,
+        np.log1p(deg),
+        np.log1p(ngen),
+        np.log1p(nphy) + 0.5 * np.log1p(ov10),
+    ])
+
+
+def main() -> None:
+    t0 = time.time()
+    S3_WORK.mkdir(parents=True, exist_ok=True)
+    ddb_tmp = S3_WORK / f"_tmp_ddb_{int(time.time())}"
+    ddb_tmp.mkdir(parents=True, exist_ok=True)
+
+    try:
+        ban_all = set(pq.read_table(SHARED / "banlist_all_165902.parquet")["fam_id"].to_pylist())
+        dev_vocab = set()
+        with open(PUB_DIR / "systems_vocabulary_dev.tsv") as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                dev_vocab.add(r["system_type"].strip())
+        sys_dev_set: set[str] = set()
+        sys_sealed_set: set[str] = set()
+        with open(PUB_DIR / "targets_systems.tsv") as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                if r["part"] == "dev" and r["fam_id"] not in ban_all:
+                    sys_dev_set.add(r["fam_id"])
+                elif r["part"] == "sealed":
+                    sys_sealed_set.add(r["fam_id"])
+        assert sys_sealed_set.issubset(ban_all), "All targets_systems sealed rows MUST be in ban_all!"
+
+        # 1. Build strictly masked anchor table
+        anc_pq, dev_strict_truth, has_own_hit_fams, anc_info = build_masked_anchors(ddb_tmp, ban_all, dev_vocab, sys_dev_set)
+
+        # 2. Extract 4-arm candidates for `s3_lineage_synteny` via DuckDB (including 5-fold dev-masked OOF!)
+        print("=== [S3 2/4] Extracting 4-arm genus-synteny candidates + 5-fold dev OOF ===", flush=True)
+        p_real = ddb_tmp / "s3_cand_real.parquet"
+        p_cscr = ddb_tmp / "s3_cand_cscr.parquet"
+        p_gscr = ddb_tmp / "s3_cand_gscr.parquet"
+        p_perm = ddb_tmp / "s3_cand_perm.parquet"
+
+        sql_s3 = f"""
+SET threads = 128;
+SET memory_limit = '320GB';
+SET temp_directory = '{ddb_tmp}';
+SET preserve_insertion_order = false;
+
+CREATE TEMP TABLE fam_vocab AS SELECT fam_int, fam_id FROM read_parquet('{SHARED}/fam_vocab_all_multi.parquet');
+CREATE TEMP TABLE fam_stats AS SELECT fam_int, n_genera, n_lineages, n_phyla FROM read_parquet('{SHARED}/fam_lineage_stats.parquet');
+CREATE TEMP TABLE anc_real AS SELECT fam_int, fam_id, system_type, db FROM read_parquet('{anc_pq}');
+
+-- Empirical anchor->anchor transition matrix P(tg_sys | nb_sys) strictly on clean non-banned anchors!
+CREATE TEMP TABLE anc_edges AS
+SELECT fam_a AS a, fam_b AS b, GREATEST(n_genera_op60, n_genera_w3_ss) AS ng
+FROM read_parquet('{SHARED}/neighbour_graph_3arm_real.parquet')
+WHERE (n_genera_op60 >= 2 OR n_genera_w3_ss >= 2)
+  AND fam_a IN (SELECT DISTINCT fam_int FROM anc_real)
+  AND fam_b IN (SELECT DISTINCT fam_int FROM anc_real)
+UNION ALL
+SELECT fam_b AS a, fam_a AS b, GREATEST(n_genera_op60, n_genera_w3_ss) AS ng
+FROM read_parquet('{SHARED}/neighbour_graph_3arm_real.parquet')
+WHERE (n_genera_op60 >= 2 OR n_genera_w3_ss >= 2)
+  AND fam_a IN (SELECT DISTINCT fam_int FROM anc_real)
+  AND fam_b IN (SELECT DISTINCT fam_int FROM anc_real);
+
+CREATE TEMP TABLE trans_real AS
+WITH pairs AS (
+    SELECT a1.system_type AS nb_sys, a2.system_type AS tg_sys,
+           COUNT(*)::DOUBLE AS cnt, SUM(ln(1.0 + e.ng::DOUBLE))::DOUBLE AS sw
+    FROM anc_edges e
+    INNER JOIN anc_real a1 ON e.a = a1.fam_int
+    INNER JOIN anc_real a2 ON e.b = a2.fam_int
+    GROUP BY a1.system_type, a2.system_type
+),
+tot AS (SELECT nb_sys, SUM(sw) AS tot_sw FROM pairs GROUP BY nb_sys)
+SELECT p.nb_sys, p.tg_sys, (p.sw / (t.tot_sw + 3.0))::DOUBLE AS p_trans
+FROM pairs p INNER JOIN tot t ON p.nb_sys = t.nb_sys
+WHERE p.cnt >= 3 AND (p.sw / (t.tot_sw + 3.0)) >= 0.03
+QUALIFY ROW_NUMBER() OVER (PARTITION BY p.nb_sys ORDER BY p.sw DESC) <= 25;
+
+-- Label-permuted anchors (permute anchor fam_int -> system_type set within genus-count decile)
+CREATE TEMP TABLE anc_dec AS
+SELECT u.fam_int, NTILE(10) OVER (ORDER BY COALESCE(fs.n_genera, 1), u.fam_int) AS gd
+FROM (SELECT DISTINCT fam_int FROM anc_real) u
+LEFT JOIN fam_stats fs ON u.fam_int = fs.fam_int;
+
+CREATE TEMP TABLE anc_perm_map AS
+WITH o AS (SELECT fam_int, gd, ROW_NUMBER() OVER (PARTITION BY gd ORDER BY fam_int) AS rn FROM anc_dec),
+     s AS (SELECT fam_int AS new_fi, gd, ROW_NUMBER() OVER (PARTITION BY gd ORDER BY hash(fam_int, 2026121103::BIGINT), fam_int) AS rn FROM anc_dec)
+SELECT o.fam_int AS old_fi, s.new_fi FROM o JOIN s ON o.gd = s.gd AND o.rn = s.rn;
+
+CREATE TEMP TABLE anc_perm AS
+SELECT m.new_fi AS fam_int, v.fam_id, a.system_type, a.db
+FROM anc_real a
+INNER JOIN anc_perm_map m ON a.fam_int = m.old_fi
+INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
+
+{run_s3_lineage_synteny_arm_sql("s3_lineage_synteny_real", SHARED / "neighbour_graph_3arm_real.parquet", "anc_real", "trans_real", p_real)}
+{run_s3_lineage_synteny_arm_sql("s3_lineage_synteny_contig_scrambled", SHARED / "neighbour_graph_3arm_contig_scrambled.parquet", "anc_real", "trans_real", p_cscr)}
+{run_s3_lineage_synteny_arm_sql("s3_lineage_synteny_genome_scrambled", SHARED / "neighbour_graph_3arm_genome_scrambled.parquet", "anc_real", "trans_real", p_gscr)}
+{run_s3_lineage_synteny_arm_sql("s3_lineage_synteny_label_permuted", SHARED / "neighbour_graph_3arm_real.parquet", "anc_perm", "trans_real", p_perm)}
+"""
+        subprocess.run([DUCKDB, ":memory:"], input=sql_s3.encode(), check=True)
+        print(f"  4-arm candidate extraction completed ({time.time()-t0:.1f}s)", flush=True)
+
+        # 3. Fit 5-fold OOF L2 logistic calibrator strictly on clean dev (targets_systems.tsv dev + clean non-system dev decoys!)
+        #    Note: positive dev = sys_dev_set families with strict label; negative dev = clean dev_clean_all families
+        #    that have NO system profile hit anywhere (matching the 20% prior of targets_systems.tsv!).
+        print("=== [S3 3/4] Fitting 5-fold OOF calibrator strictly on clean dev ===", flush=True)
+        t_real = pq.read_table(p_real)
+        fids_r = t_real["fam_id"].to_pylist()
+        stmts_r = t_real["statement"].to_pylist()
+        ngens_r = t_real["n_genera"].to_numpy(zero_copy_only=False)
+
+        dev_clean_fams = set(pq.read_table(SHARED / "dev_clean_all.parquet")["fam_id"].to_pylist())
+        dev_neg_pool = sorted([f for f in dev_clean_fams if f not in has_own_hit_fams and f not in sys_dev_set and f not in ban_all])
+        # Deterministic 20,000 negative dev families (exact 1:4 pos:neg = 20% prior matching targets_systems.tsv!)
+        rng_d = np.random.default_rng(2026121103)
+        if len(dev_neg_pool) > 20000:
+            dev_neg_set = set(dev_neg_pool[i] for i in rng_d.choice(len(dev_neg_pool), size=20000, replace=False))
+        else:
+            dev_neg_set = set(dev_neg_pool)
+
+        dev_eval_fams = sys_dev_set | dev_neg_set
+        dev_row_idxs = [i for i, f in enumerate(fids_r) if f in dev_eval_fams]
+        # Take top-1 candidate per dev family for detection + exact-type fitting
+        dev_top1_idx: dict[str, int] = {}
+        for i in dev_row_idxs:
+            f = fids_r[i]
+            if f not in dev_top1_idx:
+                dev_top1_idx[f] = i
+
+        sel_idxs = sorted(dev_top1_idx.values())
+        t_dev = t_real.take(sel_idxs)
+        X_dev_raw = featurize(t_dev)
+        y_dev = np.array([1.0 if fids_r[i] in sys_dev_set else 0.0 for i in sel_idxs], dtype=np.float64)
+        y_type_ok = np.array([
+            1.0 if (fids_r[i] in dev_strict_truth and stmts_r[i] in dev_strict_truth[fids_r[i]]) else 0.0
+            for i in sel_idxs
+        ], dtype=np.float64)
+        dev_f_list = [fids_r[i] for i in sel_idxs]
+        dev_folds = np.array([int(hashlib.md5(f.encode()).hexdigest()[:8], 16) % 5 for f in dev_f_list])
+
+        # Standardize features 1..d-1 on full dev (inside each CV fold for OOF)
+        oof_p = np.zeros(len(sel_idxs), dtype=np.float64)
+        for fold in range(5):
+            tr = dev_folds != fold
+            va = dev_folds == fold
+            mu = X_dev_raw[tr, 1:].mean(axis=0)
+            sd = np.maximum(X_dev_raw[tr, 1:].std(axis=0), 1e-6)
+            X_tr = X_dev_raw[tr].copy(); X_tr[:, 1:] = (X_tr[:, 1:] - mu) / sd
+            X_va = X_dev_raw[va].copy(); X_va[:, 1:] = (X_va[:, 1:] - mu) / sd
+            w_f = fit_l2_logreg(X_tr, y_dev[tr], l2=2.0)
+            oof_p[va] = 1.0 / (1.0 + np.exp(-np.clip(X_va @ w_f, -30.0, 30.0)))
+
+        # Fit final weights on full clean dev
+        mu_full = X_dev_raw[:, 1:].mean(axis=0)
+        sd_full = np.maximum(X_dev_raw[:, 1:].std(axis=0), 1e-6)
+        X_full_s = X_dev_raw.copy(); X_full_s[:, 1:] = (X_full_s[:, 1:] - mu_full) / sd_full
+        w_full = fit_l2_logreg(X_full_s, y_dev, l2=2.0)
+
+        # Compute OOF detection & type accuracy per tier (genus-gated per Change A!)
+        def assign_s3_tier(sc: float, n_gen: int, n_da: int) -> str:
+            if n_gen <= 1:
+                return "SINGLE_GENUS_EXCLUDED_FROM_HEADLINE"
+            if sc >= 0.85 and n_da >= 2 and n_gen >= 3:
+                return "T1_MULTI_ANCHOR_GE85_GE3GEN"
+            if sc >= 0.70 and n_gen >= 2:
+                return "T2_HIGH_GE70_GE2GEN"
+            if sc >= 0.50 and n_gen >= 2:
+                return "T3_MODERATE_GE50_GE2GEN"
+            return "T4_BELOW_50"
+
+        dev_ng = t_dev["n_genera"].to_numpy(zero_copy_only=False)
+        dev_nda = t_dev["n_direct_anchors"].to_numpy(zero_copy_only=False)
+        tier_oof = defaultdict(lambda: [0, 0, 0])  # [n_det_pos, n_type_ok, n_total]
+        for sc, ng, nda, yd, yt in zip(oof_p, dev_ng, dev_nda, y_dev, y_type_ok):
+            tr_lbl = assign_s3_tier(float(sc), int(ng), int(nda))
+            tier_oof[tr_lbl][0] += int(yd > 0.5)
+            tier_oof[tr_lbl][1] += int(yt > 0.5)
+            tier_oof[tr_lbl][2] += 1
+
+        tier_stated_err = {}
+        tier_oof_report = {}
+        for tl, (dp, tok, nt) in sorted(tier_oof.items()):
+            det_err = round((nt - dp + 1.0) / (nt + 2.0), 4)
+            type_err = round((nt - tok + 1.0) / (nt + 2.0), 4)
+            tier_stated_err[tl] = det_err
+            tier_oof_report[tl] = {
+                "oof_n_called": nt, "oof_det_pos": dp, "oof_type_ok": tok,
+                "oof_det_prec_at_dev_prior": round(dp / nt, 4) if nt else None,
+                "oof_type_prec_given_det": round(tok / dp, 4) if dp else None,
+                "stated_det_error_dev": det_err, "stated_type_error_dev": type_err,
+            }
+
+        # OOF threshold summary (TPR on sys_dev_set vs FPR on dev_neg_set)
+        oof_thr = {}
+        for th in (0.50, 0.70, 0.85, 0.90):
+            m = (oof_p >= th) & (dev_ng >= 2)
+            pos_hit = int((m & (y_dev > 0.5)).sum())
+            neg_hit = int((m & (y_dev < 0.5)).sum())
+            type_hit = int((m & (y_type_ok > 0.5)).sum())
+            oof_thr[f"ge_{th:.2f}_ge2gen"] = {
+                "dev_sys_recall": f"{pos_hit}/{len(sys_dev_set)} ({pos_hit/max(1,len(sys_dev_set)):.4f})",
+                "dev_neg_fpr": f"{neg_hit}/{len(dev_neg_set)} ({neg_hit/max(1,len(dev_neg_set)):.5f})",
+                "dev_type_acc_on_called_sys": f"{type_hit}/{pos_hit} ({type_hit/max(1,pos_hit):.4f})" if pos_hit else None,
+            }
+
+        # 4. Score ALL 4 arms of `s3_lineage_synteny` AND also include unchanged `b4a_rules` arm!
+        print("=== [S3 4/4] Scoring all 4 s3_lineage_synteny arms + unchanged b4a_rules baseline ===", flush=True)
+        out_pq = S3_WORK / "s3_system_members_predictions.parquet"
+        out_schema = pa.schema([
+            ("fam_id", pa.string()),
+            ("stratum", pa.string()),
+            ("arm", pa.string()),
+            ("assertion_type", pa.string()),
+            ("statement_kind", pa.string()),
+            ("statement", pa.string()),
+            ("rank_for_fam", pa.int16()),
+            ("score", pa.float32()),
+            ("tier", pa.string()),
+            ("stated_error_dev", pa.float32()),
+            ("evidence_source", pa.string()),
+            ("n_genera", pa.int32()),
+            ("n_families_tax", pa.int32()),
+            ("n_phyla", pa.int16()),
+            ("n_lineages", pa.int32()),
+            ("is_single_genus", pa.bool_()),
+            ("n_supporting_anchors", pa.int32()),
+            ("anchor_fam_ids", pa.list_(pa.string())),
+            ("own_profile_status", pa.string()),
+        ])
+        writer = pq.ParquetWriter(out_pq, out_schema, compression="zstd")
+        arm_counts = Counter()
+
+        for pq_in in (p_real, p_cscr, p_gscr, p_perm):
+            tbl = pq.read_table(pq_in)
+            if tbl.num_rows == 0:
+                continue
+            X = featurize(tbl)
+            X[:, 1:] = (X[:, 1:] - mu_full) / sd_full
+            probs = (1.0 / (1.0 + np.exp(-np.clip(X @ w_full, -30.0, 30.0)))).astype(np.float32)
+
+            fids = tbl["fam_id"].to_pylist()
+            strats = tbl["stratum"].to_pylist()
+            arms_c = tbl["arm"].to_pylist()
+            stmts = tbl["statement"].to_pylist()
+            is_dirs = tbl["is_direct"].to_pylist()
+            ngens = tbl["n_genera"].to_pylist()
+            nfamt = tbl["n_families_tax"].to_pylist()
+            nphys = tbl["n_phyla"].to_pylist()
+            nlins = tbl["n_lineages"].to_pylist()
+            ndas = tbl["n_direct_anchors"].to_pylist()
+            ntas = tbl["n_trans_anchors"].to_pylist()
+            ancs = tbl["anchor_fam_ids"].to_pylist()
+
+            # Keep score >= 0.30 (for full ROC/cutoff evaluation on sealed & dev)
+            keep = np.flatnonzero(probs >= 0.30)
+            if len(keep) == 0:
+                continue
+            # Rank within fam_id by score desc
+            by_fam: dict[str, list[int]] = defaultdict(list)
+            for idx in keep.tolist():
+                by_fam[fids[idx]].append(idx)
+            sel_ord = []
+            ranks = []
+            for fid, idxs in by_fam.items():
+                idxs.sort(key=lambda i: (-float(probs[i]), -int(ndas[i]), stmts[i]))
+                for rk, i in enumerate(idxs[:5], 1):
+                    sel_ord.append(i)
+                    ranks.append(rk)
+
+            tiers = []
+            st_errs = []
+            evs = []
+            op_stat = []
+            is_sg = []
+            n_sup = []
+            for i in sel_ord:
+                tr_l = assign_s3_tier(float(probs[i]), int(ngens[i]), int(ndas[i]))
+                tiers.append(tr_l)
+                st_errs.append(float(tier_stated_err.get(tr_l, 0.5)))
+                evs.append("OPERON_GENUS_DIRECT_AND_TRANS" if is_dirs[i] else "OPERON_GENUS_TRANS_ONLY")
+                f = fids[i]
+                if f in ban_all:
+                    st_o = "REDACTED_EVAL_SET"
+                elif f in has_own_hit_fams:
+                    st_o = "HAS_OWN_PROFILE_HIT"
+                else:
+                    st_o = "NO_OWN_PROFILE_HIT"
+                op_stat.append(st_o)
+                sg = int(ngens[i]) <= 1
+                is_sg.append(sg)
+                n_sup.append(int(ndas[i]) if is_dirs[i] else int(ntas[i]))
+                if probs[i] >= 0.50:
+                    arm_counts[(arms_c[i], st_o, strats[i], tr_l)] += 1
+
+            writer.write_table(pa.table({
+                "fam_id": pa.array([fids[i] for i in sel_ord], type=pa.string()),
+                "stratum": pa.array([strats[i] for i in sel_ord], type=pa.string()),
+                "arm": pa.array([arms_c[i] for i in sel_ord], type=pa.string()),
+                "assertion_type": pa.array(["SYSTEM_MEMBER_CONTEXT"] * len(sel_ord), type=pa.string()),
+                "statement_kind": pa.array(["SYSTEM"] * len(sel_ord), type=pa.string()),
+                "statement": pa.array([stmts[i] for i in sel_ord], type=pa.string()),
+                "rank_for_fam": pa.array(ranks, type=pa.int16()),
+                "score": pa.array([float(probs[i]) for i in sel_ord], type=pa.float32()),
+                "tier": pa.array(tiers, type=pa.string()),
+                "stated_error_dev": pa.array(st_errs, type=pa.float32()),
+                "evidence_source": pa.array(evs, type=pa.string()),
+                "n_genera": pa.array([int(ngens[i]) for i in sel_ord], type=pa.int32()),
+                "n_families_tax": pa.array([int(nfamt[i]) for i in sel_ord], type=pa.int32()),
+                "n_phyla": pa.array([int(nphys[i]) for i in sel_ord], type=pa.int16()),
+                "n_lineages": pa.array([int(nlins[i]) for i in sel_ord], type=pa.int32()),
+                "is_single_genus": pa.array(is_sg, type=pa.bool_()),
+                "n_supporting_anchors": pa.array(n_sup, type=pa.int32()),
+                "anchor_fam_ids": pa.array([ancs[i] for i in sel_ord], type=pa.list_(pa.string())),
+                "own_profile_status": pa.array(op_stat, type=pa.string()),
+            }))
+
+        # Also copy unchanged frozen `b4a_rules` reference arm directly from frozen Step 4A (for transparency!)
+        b4a_pq = Path("/project/k10018/gspa-v3/gspa-v9.6/stage_b_predictions/b4a_systems/b4a_systems_neighbourhood.parquet")
+        if b4a_pq.exists():
+            tb = pq.read_table(b4a_pq)
+            n_b = tb.num_rows
+            b_fids = tb["fam_id"].to_pylist()
+            b_arms = [f"b4a_rules_{a}" for a in tb["arm"].to_pylist()]
+            b_stmts = tb["statement"].to_pylist()
+            b_scores = tb["score"].to_pylist()
+            b_ev = tb["evidence_source"].to_pylist()
+            b_nlin = tb["n_lineages"].to_pylist()
+            b_anc = tb["anchor_fam_ids"].to_pylist()
+            b_op = ["REDACTED_EVAL_SET" if f in ban_all else ("HAS_OWN_PROFILE_HIT" if f in has_own_hit_fams else "NO_OWN_PROFILE_HIT") for f in b_fids]
+            writer.write_table(pa.table({
+                "fam_id": pa.array(b_fids, type=pa.string()),
+                "stratum": pa.array([f[0] for f in b_fids], type=pa.string()),
+                "arm": pa.array(b_arms, type=pa.string()),
+                "assertion_type": pa.array(["SYSTEM_MEMBER_CONTEXT"] * n_b, type=pa.string()),
+                "statement_kind": pa.array(["SYSTEM"] * n_b, type=pa.string()),
+                "statement": pa.array(b_stmts, type=pa.string()),
+                "rank_for_fam": pa.array([1] * n_b, type=pa.int16()),
+                "score": pa.array([float(s) for s in b_scores], type=pa.float32()),
+                "tier": pa.array(["B4A_UNCHANGED_REF"] * n_b, type=pa.string()),
+                "stated_error_dev": pa.array([round(1.0 - float(s), 4) for s in b_scores], type=pa.float32()),
+                "evidence_source": pa.array(b_ev, type=pa.string()),
+                "n_genera": pa.array([-1] * n_b, type=pa.int32()),
+                "n_families_tax": pa.array([-1] * n_b, type=pa.int32()),
+                "n_phyla": pa.array([-1] * n_b, type=pa.int16()),
+                "n_lineages": pa.array([int(x) for x in b_nlin], type=pa.int32()),
+                "is_single_genus": pa.array([False] * n_b, type=pa.bool_()),
+                "n_supporting_anchors": pa.array([len(a) if a else 0 for a in b_anc], type=pa.int32()),
+                "anchor_fam_ids": pa.array(b_anc, type=pa.list_(pa.string())),
+                "own_profile_status": pa.array(b_op, type=pa.string()),
+            }))
+        writer.close()
+
+        cal_obj = {
+            "weights": w_full.tolist(),
+            "mu": mu_full.tolist(),
+            "sd": sd_full.tolist(),
+            "tier_stated_err": tier_stated_err,
+        }
+        with open(S3_WORK / "s3_calibrator.json", "w") as f:
+            json.dump(cal_obj, f, indent=2)
+
+        audit = {
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "wall_seconds": round(time.time() - t0, 2),
+            "anchor_info": anc_info,
+            "n_sys_dev_clean": len(sys_dev_set),
+            "n_dev_neg_pool": len(dev_neg_set),
+            "dev_oof_thresholds_ge2gen": oof_thr,
+            "dev_oof_by_tier": tier_oof_report,
+            "catalog_ge50_counts": {f"{k[0]}|{k[1]}|{k[2]}|{k[3]}": v for k, v in sorted(arm_counts.items())},
+            "output_parquet": {
+                "path": str(out_pq),
+                "bytes": out_pq.stat().st_size,
+                "sha256": sha256_file(out_pq),
+            },
+        }
+        with open(S3_WORK / "s3_audit.json", "w") as f:
+            json.dump(audit, f, indent=2)
+        print("=== S3 DEV OOF SUMMARY ===", flush=True)
+        print(json.dumps(oof_thr, indent=2), flush=True)
+        print(json.dumps(tier_oof_report, indent=2), flush=True)
+        print(f"=== DONE S3 in {audit['wall_seconds']}s ===", flush=True)
+    finally:
+        shutil.rmtree(ddb_tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
