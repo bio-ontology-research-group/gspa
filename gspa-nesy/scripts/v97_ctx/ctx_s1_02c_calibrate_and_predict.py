@@ -423,9 +423,9 @@ COPY (
     FROM read_parquet('{raw_func_pq}') f
     LEFT JOIN ban_all b ON f.fam_id = b.fam_id
     LEFT JOIN tier_err te ON f.statement_kind = te.statement_kind AND f.tier = te.tier
-    LEFT JOIN seq_base sb ON (b.fam_id IS NULL) AND f.fam_id = sb.fam_id
-    LEFT JOIN go_dag d_conf ON f.statement_kind = 'GO_MF' AND sb.top_v95_mf_go = d_conf.child_go AND f.statement = d_conf.anc_go
-    LEFT JOIN go_dag d_spec ON f.statement_kind = 'GO_MF' AND f.statement = d_spec.child_go AND sb.top_v95_mf_go = d_spec.anc_go
+    LEFT JOIN seq_base sb ON f.fam_id = sb.fam_id
+    LEFT JOIN go_dag d_conf ON sb.top_v95_mf_go = d_conf.child_go AND f.statement = d_conf.anc_go
+    LEFT JOIN go_dag d_spec ON f.statement = d_spec.child_go AND sb.top_v95_mf_go = d_spec.anc_go
 ) TO '{out_func_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
 
 -- Statements per target family (REVIEW_scorer.md S1!)
