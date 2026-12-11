@@ -243,26 +243,28 @@ COPY (
 
 
 def run_s3_lineage_synteny_arm_sql(arm_name: str, graph_pq: Path, anc_tbl: str, trans_tbl: str, out_cand_pq: Path) -> str:
-    """Computes genus-based multi-anchor synteny features for EVERY (target, system_type) pair in DuckDB."""
+    """Computes strict operon-coupled (op60: same strand, <= 60 bp) genus-based multi-anchor synteny features
+    for EVERY (target, system_type) pair in DuckDB, including target-genus specificity (`op60_gen_cov`) and
+    system-type purity (`anchor_purity`) so background housekeeping genes touching random anchors are rejected!"""
     return f"""
 CREATE OR REPLACE TEMP TABLE dir_edges AS
 SELECT fam_a AS tg, fam_b AS nb,
-       GREATEST(n_genera_op60, n_genera_w3_ss) AS n_gen_e,
-       GREATEST(n_families_tax_op60, n_families_tax_w3_ss) AS n_famtax_e,
-       GREATEST(n_phyla_op60, n_phyla_w3_ss) AS n_phy_e,
-       GREATEST(n_lineages_op60, n_lineages_w3_ss) AS n_lin_e,
+       n_genera_op60 AS n_gen_e,
+       n_families_tax_op60 AS n_famtax_e,
+       n_phyla_op60 AS n_phy_e,
+       n_lineages_op60 AS n_lin_e,
        n_genera_op60, n_genera_overlap_le10
 FROM read_parquet('{graph_pq}')
-WHERE n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2)
+WHERE n_lineages_op60 >= 2
 UNION ALL
 SELECT fam_b AS tg, fam_a AS nb,
-       GREATEST(n_genera_op60, n_genera_w3_ss) AS n_gen_e,
-       GREATEST(n_families_tax_op60, n_families_tax_w3_ss) AS n_famtax_e,
-       GREATEST(n_phyla_op60, n_phyla_w3_ss) AS n_phy_e,
-       GREATEST(n_lineages_op60, n_lineages_w3_ss) AS n_lin_e,
+       n_genera_op60 AS n_gen_e,
+       n_families_tax_op60 AS n_famtax_e,
+       n_phyla_op60 AS n_phy_e,
+       n_lineages_op60 AS n_lin_e,
        n_genera_op60, n_genera_overlap_le10
 FROM read_parquet('{graph_pq}')
-WHERE n_lineages_op60 >= 2 OR (n_genera_w3_ss >= 2 AND n_phyla_w3_ss >= 2);
+WHERE n_lineages_op60 >= 2;
 
 CREATE OR REPLACE TEMP TABLE nb_deg AS
 SELECT nb, COUNT(*)::DOUBLE AS deg,
@@ -278,7 +280,7 @@ FROM dir_edges GROUP BY tg;
 CREATE OR REPLACE TEMP TABLE sys_edges AS
 SELECT
     e.tg, e.nb, e.n_gen_e, e.n_famtax_e, e.n_phy_e, e.n_lin_e, e.n_genera_op60, e.n_genera_overlap_le10,
-    (ln(1.0 + e.n_gen_e::DOUBLE) * d.idf_w * (CASE WHEN e.n_genera_op60 >= 2 THEN 1.5 ELSE 1.0 END))::DOUBLE AS ew
+    (ln(1.0 + e.n_gen_e::DOUBLE) * d.idf_w * (CASE WHEN e.n_genera_overlap_le10 >= 2 THEN 1.35 ELSE 1.0 END))::DOUBLE AS ew
 FROM dir_edges e
 INNER JOIN (SELECT DISTINCT fam_int FROM {anc_tbl}) ha ON e.nb = ha.fam_int
 INNER JOIN nb_deg d ON e.nb = d.nb
@@ -308,7 +310,7 @@ INNER JOIN {anc_tbl} a ON se.nb = a.fam_int
 INNER JOIN fam_vocab va ON se.nb = va.fam_int
 GROUP BY se.tg, a.system_type;
 
--- Co-operon transition votes: anchor carries A -> empirical P(target=S | anchor=A) from non-banned anchor-anchor edges
+-- Co-operon transition votes: anchor carries A -> empirical P(target=S | anchor=A) from non-banned anchor-anchor op60 edges
 CREATE OR REPLACE TEMP TABLE trans_votes AS
 SELECT
     se.tg,
@@ -328,7 +330,7 @@ INNER JOIN fam_vocab va ON se.nb = va.fam_int
 GROUP BY se.tg, t.tg_sys
 HAVING SUM(se.ew * t.p_trans) >= 0.05;
 
--- Union direct + transition candidates (top-5 per target by combined score proxy)
+-- Union direct + transition candidates (top-5 per target by combined specificity-aware proxy)
 COPY (
     WITH merged AS (
         SELECT
@@ -351,12 +353,14 @@ COPY (
     )
     SELECT
         vtg.fam_id,
-        substr(vtg.fam_id, 1, 1) AS stratum,
+        CASE WHEN vtg.fam_id LIKE 'rak%' THEN 'R' ELSE substr(vtg.fam_id, 1, 1) END AS stratum,
         '{arm_name}' AS arm,
         m.statement,
         m.is_direct,
         m.direct_ew,
         (m.direct_ew / GREATEST(td.tg_tot_gen_w, 1e-6))::DOUBLE AS dir_gen_frac,
+        (m.direct_ew / GREATEST(ts.tot_sys_ew, 1e-6))::DOUBLE AS anchor_purity,
+        LEAST(1.0, m.n_genera::DOUBLE / GREATEST(COALESCE(fs.n_genera, m.n_genera, 1)::DOUBLE, 1.0))::DOUBLE AS op60_gen_cov,
         m.n_direct_anchors,
         m.trans_ew,
         (m.trans_ew / GREATEST(td.tg_tot_gen_w, 1e-6))::DOUBLE AS trans_gen_frac,
@@ -394,12 +398,14 @@ DROP TABLE dir_edges;
 def featurize(tbl: pa.Table) -> np.ndarray:
     n = tbl.num_rows
     if n == 0:
-        return np.zeros((0, 15), dtype=np.float64)
+        return np.zeros((0, 17), dtype=np.float64)
     def col(name: str) -> np.ndarray:
         return np.nan_to_num(tbl[name].to_numpy(zero_copy_only=False).astype(np.float64), nan=0.0)
     is_dir = col("is_direct")
     n_da = col("n_direct_anchors")
     dgf = col("dir_gen_frac")
+    ap = col("anchor_purity")
+    cov = col("op60_gen_cov")
     dew = col("direct_ew")
     tgf = col("trans_gen_frac")
     tew = col("trans_ew")
@@ -415,6 +421,8 @@ def featurize(tbl: pa.Table) -> np.ndarray:
     return np.column_stack([
         np.ones(n, dtype=np.float64),
         dgf,
+        ap,
+        cov,
         np.log1p(dew),
         np.log1p(n_da),
         multi_anc,
@@ -473,17 +481,17 @@ CREATE TEMP TABLE fam_vocab AS SELECT fam_int, fam_id FROM read_parquet('{SHARED
 CREATE TEMP TABLE fam_stats AS SELECT fam_int, n_genera, n_lineages, n_phyla FROM read_parquet('{SHARED}/fam_lineage_stats.parquet');
 CREATE TEMP TABLE anc_real AS SELECT fam_int, fam_id, system_type, db FROM read_parquet('{anc_pq}');
 
--- Empirical anchor->anchor transition matrix P(tg_sys | nb_sys) strictly on clean non-banned anchors!
+-- Empirical anchor->anchor op60 transition matrix P(tg_sys | nb_sys) strictly on clean non-banned anchors!
 CREATE TEMP TABLE anc_edges AS
-SELECT fam_a AS a, fam_b AS b, GREATEST(n_genera_op60, n_genera_w3_ss) AS ng
+SELECT fam_a AS a, fam_b AS b, n_genera_op60 AS ng
 FROM read_parquet('{SHARED}/neighbour_graph_3arm_real.parquet')
-WHERE (n_genera_op60 >= 2 OR n_genera_w3_ss >= 2)
+WHERE n_genera_op60 >= 2
   AND fam_a IN (SELECT DISTINCT fam_int FROM anc_real)
   AND fam_b IN (SELECT DISTINCT fam_int FROM anc_real)
 UNION ALL
-SELECT fam_b AS a, fam_a AS b, GREATEST(n_genera_op60, n_genera_w3_ss) AS ng
+SELECT fam_b AS a, fam_a AS b, n_genera_op60 AS ng
 FROM read_parquet('{SHARED}/neighbour_graph_3arm_real.parquet')
-WHERE (n_genera_op60 >= 2 OR n_genera_w3_ss >= 2)
+WHERE n_genera_op60 >= 2
   AND fam_a IN (SELECT DISTINCT fam_int FROM anc_real)
   AND fam_b IN (SELECT DISTINCT fam_int FROM anc_real);
 
@@ -527,35 +535,49 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
         subprocess.run([DUCKDB, ":memory:"], input=sql_s3.encode(), check=True)
         print(f"  4-arm candidate extraction completed ({time.time()-t0:.1f}s)", flush=True)
 
-        # 3. Fit 5-fold OOF L2 logistic calibrator strictly on clean dev (targets_systems.tsv dev + clean non-system dev decoys!)
-        #    Note: positive dev = sys_dev_set families with strict label; negative dev = clean dev_clean_all families
-        #    that have NO system profile hit anywhere (matching the 20% prior of targets_systems.tsv!).
-        print("=== [S3 3/4] Fitting 5-fold OOF calibrator strictly on clean dev ===", flush=True)
+        # 3. Fit 5-fold OOF L2 logistic calibrator strictly on clean dev (targets_systems.tsv dev + realistic-prior,
+        #    candidate-present, tg_n_genera-matched non-system negative families at 10:1 neg:pos ratio!)
+        print("=== [S3 3/4] Fitting 5-fold OOF calibrator strictly on clean dev (10:1 tg_n_genera-matched hard negs) ===", flush=True)
         t_real = pq.read_table(p_real)
         fids_r = t_real["fam_id"].to_pylist()
         stmts_r = t_real["statement"].to_pylist()
-        ngens_r = t_real["n_genera"].to_numpy(zero_copy_only=False)
+        tg_ngens_r = t_real["tg_n_genera"].to_numpy(zero_copy_only=False)
 
-        # Sample 20,000 degree-balanced non-banned, non-system negative families: 10,000 E/F/G + 10,000 P!
-        # (Covers BOTH core E/F/G targets_systems distribution AND low-degree P catalog distribution with zero bias!)
-        fv_all = pq.read_table(SHARED / "fam_vocab_all_multi.parquet", columns=["fam_id"])["fam_id"].to_pylist()
-        neg_efg = sorted([f for f in fv_all if f[0] in ("E", "F", "G") and f not in has_own_hit_fams and f not in sys_dev_set and f not in ban_all])
-        neg_p = sorted([f for f in fv_all if f[0] == "P" and f not in has_own_hit_fams and f not in sys_dev_set and f not in ban_all])
-        del fv_all
+        # Build top-1 candidate index per fam_id in t_real (strictly non-banned, non-system for negatives!)
+        pos_top1: dict[str, int] = {}
+        neg_top1_by_bin: dict[int, list[int]] = defaultdict(list)
+        seen_fams_r: set[str] = set()
+        def gbin(g: int) -> int:
+            if g <= 1: return 0
+            if g <= 3: return 1
+            if g <= 10: return 2
+            if g <= 30: return 3
+            if g <= 100: return 4
+            if g <= 500: return 5
+            return 6
+
+        for i, f in enumerate(fids_r):
+            if f in seen_fams_r:
+                continue
+            seen_fams_r.add(f)
+            if f in sys_dev_set:
+                pos_top1[f] = i
+            elif f not in has_own_hit_fams and f not in ban_all:
+                neg_top1_by_bin[gbin(int(tg_ngens_r[i] or 0))].append(i)
+
+        # Sample 10x candidate-present non-system negatives per tg_n_genera bin (matching positive genus-breadth!)
+        pos_bin_counts = Counter(gbin(int(tg_ngens_r[i] or 0)) for i in pos_top1.values())
         rng_d = np.random.default_rng(2026121103)
-        dev_neg_set = set(neg_efg[i] for i in rng_d.choice(len(neg_efg), size=min(10000, len(neg_efg)), replace=False))
-        dev_neg_set |= set(neg_p[i] for i in rng_d.choice(len(neg_p), size=min(10000, len(neg_p)), replace=False))
+        neg_sel_idxs: list[int] = []
+        for b_id, p_cnt in sorted(pos_bin_counts.items()):
+            pool = neg_top1_by_bin.get(b_id, [])
+            want = min(len(pool), p_cnt * 10)
+            if want > 0:
+                chosen = rng_d.choice(len(pool), size=want, replace=False)
+                neg_sel_idxs.extend(pool[int(c)] for c in chosen)
+        dev_neg_set = {fids_r[i] for i in neg_sel_idxs}
 
-        dev_eval_fams = sys_dev_set | dev_neg_set
-        dev_row_idxs = [i for i, f in enumerate(fids_r) if f in dev_eval_fams]
-        # Take top-1 candidate per dev family for detection + exact-type fitting
-        dev_top1_idx: dict[str, int] = {}
-        for i in dev_row_idxs:
-            f = fids_r[i]
-            if f not in dev_top1_idx:
-                dev_top1_idx[f] = i
-
-        sel_idxs = sorted(dev_top1_idx.values())
+        sel_idxs = sorted(list(pos_top1.values()) + neg_sel_idxs)
         t_dev = t_real.take(sel_idxs)
         X_dev_raw = featurize(t_dev)
         y_dev = np.array([1.0 if fids_r[i] in sys_dev_set else 0.0 for i in sel_idxs], dtype=np.float64)
@@ -575,16 +597,16 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
             sd = np.maximum(X_dev_raw[tr, 1:].std(axis=0), 1e-6)
             X_tr = X_dev_raw[tr].copy(); X_tr[:, 1:] = (X_tr[:, 1:] - mu) / sd
             X_va = X_dev_raw[va].copy(); X_va[:, 1:] = (X_va[:, 1:] - mu) / sd
-            w_f = fit_l2_logreg(X_tr, y_dev[tr], l2=2.0)
+            w_f = fit_l2_logreg(X_tr, y_dev[tr], l2=5.0)
             oof_p[va] = 1.0 / (1.0 + np.exp(-np.clip(X_va @ w_f, -30.0, 30.0)))
 
         # Fit final weights on full clean dev
         mu_full = X_dev_raw[:, 1:].mean(axis=0)
         sd_full = np.maximum(X_dev_raw[:, 1:].std(axis=0), 1e-6)
         X_full_s = X_dev_raw.copy(); X_full_s[:, 1:] = (X_full_s[:, 1:] - mu_full) / sd_full
-        w_full = fit_l2_logreg(X_full_s, y_dev, l2=2.0)
+        w_full = fit_l2_logreg(X_full_s, y_dev, l2=5.0)
 
-        # Compute OOF detection & type accuracy per tier (genus-gated per Change A!)
+        # Compute OOF detection & type accuracy per tier (genus-gated + specificity-gated per Change A!)
         def assign_s3_tier(sc: float, n_gen: int, n_da: int) -> str:
             if n_gen <= 1:
                 return "SINGLE_GENUS_EXCLUDED_FROM_HEADLINE"
@@ -633,6 +655,11 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
 
         # 4. Score ALL 4 arms of `s3_lineage_synteny` AND also include unchanged `b4a_rules` arm!
         print("=== [S3 4/4] Scoring all 4 s3_lineage_synteny arms + unchanged b4a_rules baseline ===", flush=True)
+        sb_tbl = pq.read_table(SHARED / "v95_seq_baseline_nonbanned.parquet", columns=["fam_id", "has_layerB_systems_default_display", "n_v95_bp_ia2_ge50"])
+        sb_has_v96_sys = {f for f, h in zip(sb_tbl["fam_id"].to_pylist(), sb_tbl["has_layerB_systems_default_display"].to_pylist()) if h}
+        sb_has_bp = {f for f, n in zip(sb_tbl["fam_id"].to_pylist(), sb_tbl["n_v95_bp_ia2_ge50"].to_pylist()) if (n or 0) > 0}
+        del sb_tbl
+
         out_pq = S3_WORK / "s3_system_members_predictions.parquet"
         out_schema = pa.schema([
             ("fam_id", pa.string()),
@@ -653,10 +680,25 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
             ("is_single_genus", pa.bool_()),
             ("n_supporting_anchors", pa.int32()),
             ("anchor_fam_ids", pa.list_(pa.string())),
+            ("has_own_profile_hit", pa.bool_()),
             ("own_profile_status", pa.string()),
+            ("seq_only_call", pa.string()),
+            ("seq_comparison", pa.string()),
         ])
         writer = pq.ParquetWriter(out_pq, out_schema, compression="zstd")
-        arm_counts = Counter()
+
+        def seq_meta_for(f: str) -> tuple[bool | None, str, str | None, str]:
+            if f in ban_all:
+                return None, "REDACTED_EVAL_SET", None, "REDACTED_EVAL_SET"
+            has_own = f in has_own_hit_fams
+            st_o = "HAS_OWN_PROFILE_HIT" if has_own else "NO_OWN_PROFILE_HIT"
+            if f in sb_has_v96_sys:
+                return has_own, st_o, "v961_system_shown", "confirms"
+            if has_own:
+                return has_own, st_o, "own_profile_hit", "confirms"
+            if f in sb_has_bp:
+                return has_own, st_o, "v95_go_bp_only", "more_specific"
+            return has_own, st_o, "none", "new"
 
         for pq_in in (p_real, p_cscr, p_gscr, p_perm):
             tbl = pq.read_table(pq_in)
@@ -683,7 +725,6 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
             keep = np.flatnonzero(probs >= 0.30)
             if len(keep) == 0:
                 continue
-            # Rank within fam_id by score desc
             by_fam: dict[str, list[int]] = defaultdict(list)
             for idx in keep.tolist():
                 by_fam[fids[idx]].append(idx)
@@ -695,30 +736,19 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
                     sel_ord.append(i)
                     ranks.append(rk)
 
-            tiers = []
-            st_errs = []
-            evs = []
-            op_stat = []
-            is_sg = []
-            n_sup = []
+            tiers, st_errs, evs, has_own_l, op_stat, seq_call_l, seq_cmp_l, is_sg, n_sup = [], [], [], [], [], [], [], [], []
             for i in sel_ord:
                 tr_l = assign_s3_tier(float(probs[i]), int(ngens[i]), int(ndas[i]))
                 tiers.append(tr_l)
                 st_errs.append(float(tier_stated_err.get(tr_l, 0.5)))
-                evs.append("OPERON_GENUS_DIRECT_AND_TRANS" if is_dirs[i] else "OPERON_GENUS_TRANS_ONLY")
-                f = fids[i]
-                if f in ban_all:
-                    st_o = "REDACTED_EVAL_SET"
-                elif f in has_own_hit_fams:
-                    st_o = "HAS_OWN_PROFILE_HIT"
-                else:
-                    st_o = "NO_OWN_PROFILE_HIT"
-                op_stat.append(st_o)
-                sg = int(ngens[i]) <= 1
-                is_sg.append(sg)
+                evs.append("OPERON_OP60_GENUS_DIRECT_AND_TRANS" if is_dirs[i] else "OPERON_OP60_GENUS_TRANS_ONLY")
+                ho, so, sc_s, scmp = seq_meta_for(fids[i])
+                has_own_l.append(ho)
+                op_stat.append(so)
+                seq_call_l.append(sc_s)
+                seq_cmp_l.append(scmp)
+                is_sg.append(int(ngens[i]) <= 1)
                 n_sup.append(int(ndas[i]) if is_dirs[i] else int(ntas[i]))
-                if probs[i] >= 0.50:
-                    arm_counts[(arms_c[i], st_o, strats[i], tr_l)] += 1
 
             writer.write_table(pa.table({
                 "fam_id": pa.array([fids[i] for i in sel_ord], type=pa.string()),
@@ -739,7 +769,10 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
                 "is_single_genus": pa.array(is_sg, type=pa.bool_()),
                 "n_supporting_anchors": pa.array(n_sup, type=pa.int32()),
                 "anchor_fam_ids": pa.array([ancs[i] for i in sel_ord], type=pa.list_(pa.string())),
+                "has_own_profile_hit": pa.array(has_own_l, type=pa.bool_()),
                 "own_profile_status": pa.array(op_stat, type=pa.string()),
+                "seq_only_call": pa.array(seq_call_l, type=pa.string()),
+                "seq_comparison": pa.array(seq_cmp_l, type=pa.string()),
             }))
 
         # Also copy unchanged frozen `b4a_rules` reference arm directly from frozen Step 4A (for transparency!)
@@ -754,10 +787,13 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
             b_ev = tb["evidence_source"].to_pylist()
             b_nlin = tb["n_lineages"].to_pylist()
             b_anc = tb["anchor_fam_ids"].to_pylist()
-            b_op = ["REDACTED_EVAL_SET" if f in ban_all else ("HAS_OWN_PROFILE_HIT" if f in has_own_hit_fams else "NO_OWN_PROFILE_HIT") for f in b_fids]
+            b_ho, b_op, b_sc, b_scmp = [], [], [], []
+            for f in b_fids:
+                ho, so, sc_s, scmp = seq_meta_for(f)
+                b_ho.append(ho); b_op.append(so); b_sc.append(sc_s); b_scmp.append(scmp)
             writer.write_table(pa.table({
                 "fam_id": pa.array(b_fids, type=pa.string()),
-                "stratum": pa.array([f[0] for f in b_fids], type=pa.string()),
+                "stratum": pa.array(["R" if f.startswith("rak") else f[0] for f in b_fids], type=pa.string()),
                 "arm": pa.array(b_arms, type=pa.string()),
                 "assertion_type": pa.array(["SYSTEM_MEMBER_CONTEXT"] * n_b, type=pa.string()),
                 "statement_kind": pa.array(["SYSTEM"] * n_b, type=pa.string()),
@@ -774,11 +810,48 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
                 "is_single_genus": pa.array([False] * n_b, type=pa.bool_()),
                 "n_supporting_anchors": pa.array([len(a) if a else 0 for a in b_anc], type=pa.int32()),
                 "anchor_fam_ids": pa.array(b_anc, type=pa.list_(pa.string())),
+                "has_own_profile_hit": pa.array(b_ho, type=pa.bool_()),
                 "own_profile_status": pa.array(b_op, type=pa.string()),
+                "seq_only_call": pa.array(b_sc, type=pa.string()),
+                "seq_comparison": pa.array(b_scmp, type=pa.string()),
             }))
         writer.close()
 
+        # Direct DuckDB recount from the final written parquet (BOTH s3_lineage_synteny_* AND b4a_rules_*, + 0-leak check!)
+        rec_sum_tsv = ddb_tmp / "s3_recount_summary.tsv"
+        rec_chk_tsv = ddb_tmp / "s3_recount_checks.tsv"
+        sql_rec = f"""
+SET threads = 32;
+CREATE TEMP TABLE ban_all AS SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet');
+COPY (
+    SELECT arm, own_profile_status, stratum, tier,
+           COUNT(*)::BIGINT AS n_rows,
+           COUNT(DISTINCT fam_id)::BIGINT AS n_fams,
+           COUNT(DISTINCT CASE WHEN rank_for_fam = 1 THEN fam_id END)::BIGINT AS n_top1_fams
+    FROM read_parquet('{out_pq}')
+    WHERE score >= 0.50 OR arm LIKE 'b4a_rules_%'
+    GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4
+) TO '{rec_sum_tsv}' (HEADER true, DELIMITER '\t');
+COPY (
+    SELECT
+        (SELECT COUNT(*) FROM read_parquet('{out_pq}'))::BIGINT AS total_rows,
+        (SELECT COUNT(*) FROM read_parquet('{out_pq}') s INNER JOIN ban_all b ON s.fam_id = b.fam_id
+         WHERE s.own_profile_status != 'REDACTED_EVAL_SET' OR s.seq_only_call IS NOT NULL OR s.has_own_profile_hit IS NOT NULL)::BIGINT AS banned_seq_leaks,
+        (SELECT COUNT(*) FROM read_parquet('{anc_pq}') a INNER JOIN ban_all b ON a.fam_id = b.fam_id)::BIGINT AS banned_anchor_leaks
+) TO '{rec_chk_tsv}' (HEADER true, DELIMITER '\t');
+"""
+        subprocess.run([DUCKDB, ":memory:"], input=sql_rec.encode(), check=True)
+        chk_row = list(csv.DictReader(open(rec_chk_tsv), delimiter="\t"))[0]
+        assert int(chk_row["banned_seq_leaks"]) == 0, f"Banned seq leak: {chk_row}"
+        assert int(chk_row["banned_anchor_leaks"]) == 0, f"Banned anchor leak: {chk_row}"
+
         cal_obj = {
+            "feature_names": [
+                "intercept", "dir_gen_frac", "anchor_purity", "op60_gen_cov", "log1p_direct_ew",
+                "log1p_n_direct_anchors", "multi_anchor", "trans_gen_frac", "log1p_trans_ew",
+                "max_p_trans", "log1p_n_trans_anchors", "tot_sys_gen_frac", "log1p_n_tot_sys_anc",
+                "is_direct", "log1p_tg_deg_total", "log1p_n_genera", "log1p_n_phyla_plus_ov10",
+            ],
             "weights": w_full.tolist(),
             "mu": mu_full.tolist(),
             "sd": sd_full.tolist(),
@@ -790,12 +863,14 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
         audit = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "wall_seconds": round(time.time() - t0, 2),
+            "parquet_integrity_checks": chk_row,
             "anchor_info": anc_info,
             "n_sys_dev_clean": len(sys_dev_set),
-            "n_dev_neg_pool": len(dev_neg_set),
+            "n_sys_dev_with_op60_cand": len(pos_top1),
+            "n_dev_neg_pool_matched": len(dev_neg_set),
             "dev_oof_thresholds_ge2gen": oof_thr,
             "dev_oof_by_tier": tier_oof_report,
-            "catalog_ge50_counts": {f"{k[0]}|{k[1]}|{k[2]}|{k[3]}": v for k, v in sorted(arm_counts.items())},
+            "recount_from_parquet_ge50_and_b4a": list(csv.DictReader(open(rec_sum_tsv), delimiter="\t")),
             "output_parquet": {
                 "path": str(out_pq),
                 "bytes": out_pq.stat().st_size,

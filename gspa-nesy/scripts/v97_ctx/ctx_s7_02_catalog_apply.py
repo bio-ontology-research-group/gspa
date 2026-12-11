@@ -241,12 +241,22 @@ FROM (
     UNION ALL
     SELECT 'V951_RAKPR_72K' AS pred_table, entry_id AS fam_id, go_id, prob_v95_p3 AS prob FROM read_parquet('{p_rk}') WHERE prob_v95_p3 >= 0.50
 ) g
-INNER JOIN rules_all r ON g.go_id = r.go_id;
+INNER JOIN rules_all r ON g.go_id = r.go_id
+WHERE g.fam_id NOT IN (SELECT fam_id FROM ban_all);
+
+CREATE TEMP TABLE arm_specs AS
+{arm_union_sql};
 
 CREATE TEMP TABLE trig_fams AS
 SELECT DISTINCT c.fam_id, fv.fam_int
 FROM v95_rule_calls c
 INNER JOIN fam_vocab fv ON c.fam_id = fv.fam_id;
+
+CREATE TEMP TABLE trig_fam_tax_rules AS
+SELECT DISTINCT a.tax_arm, tf.fam_int, c.rule_id
+FROM v95_rule_calls c
+INNER JOIN arm_specs a ON c.rule_arm = a.rule_arm
+INNER JOIN trig_fams tf ON c.fam_id = tf.fam_id;
 
 CREATE TEMP TABLE trig_fams_ge5 AS
 SELECT t.fam_int FROM trig_fams t INNER JOIN fam_stats fs ON t.fam_int = fs.fam_int WHERE fs.n_genomes >= 5;
@@ -262,31 +272,29 @@ SELECT p.fam_int, p.g_idx FROM read_parquet('{SHARED}/fam_genome_presence_s5.par
 UNION ALL
 SELECT p.fam_int, lr.g_idx FROM read_parquet('{SHARED}/fam_lineage_presence_ge2.parquet') p INNER JOIN trig_fams_lt5 t ON p.fam_int = t.fam_int INNER JOIN lin_rep_g lr ON p.lineage_idx = lr.lineage_idx;
 
-CREATE TEMP TABLE viol_agg AS
-WITH arm_specs AS (
-    {arm_union_sql}
-),
-fg_viol AS (
-    SELECT
-        gf.tax_arm, fg.fam_int, gf.rule_id,
-        COUNT(DISTINCT fg.g_idx)::INTEGER AS n_genomes_viol,
-        COUNT(DISTINCT gm.lineage_idx)::INTEGER AS n_lineages_viol,
-        COUNT(DISTINCT gm.genus_idx)::INTEGER AS n_genera_viol,
-        COUNT(DISTINCT gm.phylum_idx)::SMALLINT AS n_phyla_viol,
-        COUNT(DISTINCT CASE WHEN gm.is_hq_lowcontam THEN gm.genus_idx END)::INTEGER AS hq_lowcontam_genera_viol,
-        COUNT(DISTINCT CASE WHEN gm.cont_bin = 'cont_le_1pct' THEN fg.g_idx END)::INTEGER AS n_g_cont_le1,
-        COUNT(DISTINCT CASE WHEN gm.cont_bin = 'cont_1_to_5pct' THEN fg.g_idx END)::INTEGER AS n_g_cont_1_5,
-        COUNT(DISTINCT CASE WHEN gm.cont_bin = 'cont_gt_5pct' THEN fg.g_idx END)::INTEGER AS n_g_cont_gt5,
-        COUNT(DISTINCT CASE WHEN gm.cont_bin = 'unassessed' THEN fg.g_idx END)::INTEGER AS n_g_cont_unass
-    FROM trig_fg fg
-    INNER JOIN g_forbid gf ON fg.g_idx = gf.g_idx
-    INNER JOIN gmeta gm ON fg.g_idx = gm.g_idx
-    GROUP BY gf.tax_arm, fg.fam_int, gf.rule_id
-)
+CREATE TEMP TABLE fg_viol AS
+SELECT
+    tfr.tax_arm, fg.fam_int, tfr.rule_id,
+    COUNT(DISTINCT fg.g_idx)::INTEGER AS n_genomes_viol,
+    COUNT(DISTINCT gm.lineage_idx)::INTEGER AS n_lineages_viol,
+    COUNT(DISTINCT gm.genus_idx)::INTEGER AS n_genera_viol,
+    COUNT(DISTINCT gm.phylum_idx)::SMALLINT AS n_phyla_viol,
+    COUNT(DISTINCT CASE WHEN gm.is_hq_lowcontam THEN gm.genus_idx END)::INTEGER AS hq_lowcontam_genera_viol,
+    COUNT(DISTINCT CASE WHEN gm.cont_bin = 'cont_le_1pct' THEN fg.g_idx END)::INTEGER AS n_g_cont_le1,
+    COUNT(DISTINCT CASE WHEN gm.cont_bin = 'cont_1_to_5pct' THEN fg.g_idx END)::INTEGER AS n_g_cont_1_5,
+    COUNT(DISTINCT CASE WHEN gm.cont_bin = 'cont_gt_5pct' THEN fg.g_idx END)::INTEGER AS n_g_cont_gt5,
+    COUNT(DISTINCT CASE WHEN gm.cont_bin = 'unassessed' THEN fg.g_idx END)::INTEGER AS n_g_cont_unass
+FROM trig_fg fg
+INNER JOIN trig_fam_tax_rules tfr ON fg.fam_int = tfr.fam_int
+INNER JOIN g_forbid gf ON gf.tax_arm = tfr.tax_arm AND gf.g_idx = fg.g_idx AND gf.rule_id = tfr.rule_id
+INNER JOIN gmeta gm ON fg.g_idx = gm.g_idx
+GROUP BY tfr.tax_arm, fg.fam_int, tfr.rule_id;
+
+COPY (
 SELECT
     c.rule_set,
     c.fam_id,
-    substr(c.fam_id, 1, 1) AS stratum,
+    CASE WHEN c.fam_id LIKE 'rak%' THEN 'R' ELSE substr(c.fam_id, 1, 1) END AS stratum,
     c.pred_table,
     a.arm,
     c.rule_id,
@@ -323,12 +331,8 @@ FROM v95_rule_calls c
 INNER JOIN arm_specs a ON c.rule_arm = a.rule_arm
 INNER JOIN trig_fams tf ON c.fam_id = tf.fam_id
 INNER JOIN fg_viol v ON v.tax_arm = a.tax_arm AND v.fam_int = tf.fam_int AND v.rule_id = c.rule_id
-LEFT JOIN fam_stats fs ON tf.fam_int = fs.fam_int;
-
-COPY (
-    SELECT * FROM viol_agg
-    WHERE fam_id NOT IN (SELECT fam_id FROM ban_all)
-    ORDER BY rule_set, arm, rule_id, v95_prob DESC, fam_id
+LEFT JOIN fam_stats fs ON tf.fam_int = fs.fam_int
+ORDER BY c.rule_set, a.arm, c.rule_id, c.prob DESC, c.fam_id
 ) TO '{out_fam_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
 
 COPY (
@@ -337,7 +341,7 @@ COPY (
            COUNT(*) FILTER (WHERE v95_prob >= 0.70)::BIGINT AS n_fam_go_ge70,
            COUNT(DISTINCT fam_id)::BIGINT AS n_fams_ge50,
            SUM(n_genomes_viol)::BIGINT AS sum_viol_genome_calls_ge50
-    FROM viol_agg
+    FROM read_parquet('{out_fam_pq}')
     GROUP BY 1, 2, 3, 4, 5, 6
     ORDER BY 1, 2, 3, 5, 6
 ) TO '{sum_arm_rule_tsv}' (HEADER true, DELIMITER '\t');
@@ -347,7 +351,7 @@ COPY (
            COUNT(*)::BIGINT AS n_fam_go_ge50,
            COUNT(*) FILTER (WHERE v95_prob >= 0.70)::BIGINT AS n_fam_go_ge70,
            COUNT(DISTINCT fam_id)::BIGINT AS n_fams_ge50
-    FROM viol_agg
+    FROM read_parquet('{out_fam_pq}')
     WHERE NOT is_single_genus
     GROUP BY 1, 2, 3, 4
     ORDER BY 1, 2, 3, 4
@@ -358,7 +362,7 @@ COPY (
            COUNT(*)::BIGINT AS n_fam_go_ge50,
            COUNT(*) FILTER (WHERE v95_prob >= 0.70)::BIGINT AS n_fam_go_ge70,
            COUNT(DISTINCT fam_id)::BIGINT AS n_fams_ge50
-    FROM viol_agg
+    FROM read_parquet('{out_fam_pq}')
     WHERE NOT is_single_genus
     GROUP BY 1, 2, 3, 4
     ORDER BY 1, 2, 3, 4
@@ -370,7 +374,7 @@ COPY (
            SUM(n_g_cont_1_5)::BIGINT AS cont_1_to_5pct,
            SUM(n_g_cont_gt5)::BIGINT AS cont_gt_5pct,
            SUM(n_g_cont_unass)::BIGINT AS cont_unassessed
-    FROM viol_agg
+    FROM read_parquet('{out_fam_pq}')
     WHERE v95_prob >= 0.70
     GROUP BY 1, 2, 3
     ORDER BY 1, 2, 3
