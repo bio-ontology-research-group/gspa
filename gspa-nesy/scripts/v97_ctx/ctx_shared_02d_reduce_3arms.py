@@ -23,7 +23,7 @@ RED = WORK / "reduced"
 DUCKDB = "/project/k10018/sw/bin/duckdb"
 
 
-def reduce_pairs_sql(arm: str, b: int, out_pq: Path) -> str:
+def reduce_pairs_sub_sql(arm: str, b: int, sub: int, out_pq: Path) -> str:
     in_glob = WORK / f"pairs_{arm}" / "s*" / f"bucket={b}" / "*.parquet"
     return f"""
 COPY (
@@ -39,6 +39,7 @@ COPY (
             SUM(n_adj_ss)::INTEGER AS n_adj_ss,
             SUM(n_ov10_g)::INTEGER AS n_ov10_g
         FROM read_parquet('{in_glob}')
+        WHERE (CAST(FLOOR(fam_a / 32.0) AS INTEGER) % 4) = {sub}
         GROUP BY fam_a, fam_b, lineage_idx
     )
     SELECT
@@ -94,7 +95,7 @@ COPY (
 """
 
 
-def reduce_flanks_sql(arm: str, b: int, out_pq: Path) -> str:
+def reduce_flanks_sub_sql(arm: str, b: int, sub: int, out_pq: Path) -> str:
     in_glob = WORK / f"flanks_{arm}" / "s*" / f"bucket={b}" / "*.parquet"
     return f"""
 COPY (
@@ -106,6 +107,7 @@ COPY (
             MIN(phylum_idx)::SMALLINT AS phylum_idx,
             SUM(n_genomes)::INTEGER AS n_genomes
         FROM read_parquet('{in_glob}')
+        WHERE (CAST(FLOOR(slot_L / 32.0) AS INTEGER) % 2) = {sub}
         GROUP BY slot_L, slot_R, dir_code, focal, lineage_idx
     ),
     slot_focal AS (
@@ -140,8 +142,9 @@ COPY (
 def main() -> None:
     b = int(sys.argv[1])
     t0 = time.time()
-    shm_dir = Path(f"/dev/shm/ctx02dr_b{b:02d}_{os.getpid()}")
-    shm_dir.mkdir(parents=True, exist_ok=True)
+    # Keep temp_directory on Lustre (NOT /dev/shm!) so DuckDB never fights RAM if spilling!
+    tmp_dir = WORK / f"_tmp_red_b{b:02d}_{os.getpid()}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
     arms = ("real", "contig_scrambled", "genome_scrambled")
     for arm in arms:
         (RED / f"pairs_{arm}").mkdir(parents=True, exist_ok=True)
@@ -149,19 +152,40 @@ def main() -> None:
     (RED / "receipts").mkdir(parents=True, exist_ok=True)
 
     try:
-        parts = [
-            f"SET threads = 64;\nSET memory_limit = '240GB';\nSET temp_directory = '{shm_dir}';\nSET preserve_insertion_order = false;"
-        ]
+        hdr = f"SET threads = 32;\nSET memory_limit = '200GB';\nSET temp_directory = '{tmp_dir}';\nSET preserve_insertion_order = false;\n"
         for arm in arms:
-            parts.append(reduce_pairs_sql(arm, b, RED / f"pairs_{arm}" / f"b{b:02d}.parquet"))
-            parts.append(reduce_flanks_sql(arm, b, RED / f"flanks_{arm}" / f"b{b:02d}.parquet"))
-        subprocess.run([DUCKDB, ":memory:"], input="\n".join(parts).encode(), check=True)
+            # 4 disjoint quarters of fam_a for pairs -> 4x lower peak RAM, zero OOM!
+            sub_pqs = []
+            for sub in range(4):
+                spq = tmp_dir / f"pairs_{arm}_b{b:02d}_s{sub}.parquet"
+                subprocess.run([DUCKDB, ":memory:"], input=(hdr + reduce_pairs_sub_sql(arm, b, sub, spq)).encode(), check=True)
+                sub_pqs.append(str(spq))
+            final_p = RED / f"pairs_{arm}" / f"b{b:02d}.parquet"
+            p_list_sql = "[" + ", ".join(f"'{p}'" for p in sub_pqs) + "]"
+            merge_sql = hdr + f"COPY (SELECT * FROM read_parquet({p_list_sql})) TO '{final_p}' (FORMAT PARQUET, COMPRESSION ZSTD);\n"
+            subprocess.run([DUCKDB, ":memory:"], input=merge_sql.encode(), check=True)
+            for spq in sub_pqs:
+                Path(spq).unlink(missing_ok=True)
+
+            # 2 disjoint halves of slot_L for flanks
+            sub_fqs = []
+            for sub in range(2):
+                sfq = tmp_dir / f"flanks_{arm}_b{b:02d}_s{sub}.parquet"
+                subprocess.run([DUCKDB, ":memory:"], input=(hdr + reduce_flanks_sub_sql(arm, b, sub, sfq)).encode(), check=True)
+                sub_fqs.append(str(sfq))
+            final_f = RED / f"flanks_{arm}" / f"b{b:02d}.parquet"
+            f_list_sql = "[" + ", ".join(f"'{p}'" for p in sub_fqs) + "]"
+            merge_f = hdr + f"COPY (SELECT * FROM read_parquet({f_list_sql})) TO '{final_f}' (FORMAT PARQUET, COMPRESSION ZSTD);\n"
+            subprocess.run([DUCKDB, ":memory:"], input=merge_f.encode(), check=True)
+            for sfq in sub_fqs:
+                Path(sfq).unlink(missing_ok=True)
+
         rec = {"bucket": b, "wall_seconds": round(time.time() - t0, 2)}
         with open(RED / "receipts" / f"red_b{b:02d}.json", "w") as f:
             json.dump(rec, f)
         print(f"DONE 02d reduce bucket {b:02d} in {rec['wall_seconds']}s", flush=True)
     finally:
-        shutil.rmtree(shm_dir, ignore_errors=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
