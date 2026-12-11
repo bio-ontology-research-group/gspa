@@ -397,7 +397,7 @@ CREATE TEMP TABLE tier_err AS SELECT * FROM read_csv('{err_rows_tsv}', delim='\t
 CREATE TEMP TABLE seq_base AS SELECT fam_id, top_v95_mf_go, n_v95_mf_ia2_ge50, has_layerB_ec4_default_display FROM read_parquet('{SHARED}/v95_seq_baseline_nonbanned.parquet');
 CREATE TEMP TABLE go_dag AS
 SELECT column0 AS child_go, column1 AS anc_go
-FROM read_csv('{SHARED}/refs_ctx/go-dag.tsv', delim='\t', header=false, comment='#', columns={{'column0':'VARCHAR','column1':'VARCHAR'}});
+FROM read_csv('{SHARED}/refs_ctx/go-dag.tsv', delim='\t', header=false, skip=1, quote='', escape='', columns={{'column0':'VARCHAR','column1':'VARCHAR'}});
 
 COPY (
     SELECT
