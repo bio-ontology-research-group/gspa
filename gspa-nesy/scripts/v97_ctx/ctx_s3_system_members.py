@@ -131,7 +131,7 @@ def fit_l2_logreg(X: np.ndarray, y: np.ndarray, l2: float = 2.0) -> np.ndarray:
     return w
 
 
-def build_masked_anchors(tmp_dir: Path, ban_all: set[str], dev_vocab: set[str], sys_dev_set: set[str]) -> tuple[Path, dict[str, set[str]], set[str], dict]:
+def build_masked_anchors(tmp_dir: Path, ban_all: set[str], dev_vocab: set[str], sys_dev_set: set[str]) -> tuple[Path, Path, dict[str, set[str]], set[str], dict]:
     """Builds clean masked system anchors (ZERO banned families, ZERO AntiFam) and tracks ALL non-banned families
     that have any own profile hit so no-own-profile-hit headline reach is 100% exact."""
     print("=== [S3 1/4] Building strictly masked system anchor table (deleting all 165,902 banned families) ===", flush=True)
@@ -232,14 +232,79 @@ COPY (
         anc_pq,
         compression="zstd",
     )
+
+    # Build catalog-wide genus-bin-matched label-permuted anchors in Python/NumPy (~6s, ZERO global SQL sort!)
+    # Assigns the exact 2.67M anchor label-sets to random non-banned, non-AntiFam catalog families in the same
+    # n_genera bin across ALL fam_lineage_stats families (testing BOTH detection and typing on the real op60 graph!).
+    antifam_set = set(pq.read_table(SHARED / "antifam_all.parquet")["fam_id"].to_pylist())
+    fv_tbl = pq.read_table(SHARED / "fam_vocab_all_multi.parquet", columns=["fam_int", "fam_id"])
+    fi_to_fid = dict(zip(fv_tbl["fam_int"].to_pylist(), fv_tbl["fam_id"].to_pylist()))
+    del fv_tbl
+    fs_tbl = pq.read_table(SHARED / "fam_lineage_stats.parquet", columns=["fam_int", "n_genera"])
+    fs_fi = fs_tbl["fam_int"].to_numpy(zero_copy_only=False)
+    fs_ng = fs_tbl["n_genera"].to_numpy(zero_copy_only=False)
+    del fs_tbl
+
+    def anc_gbin(g: int) -> int:
+        if g <= 1: return 0
+        if g == 2: return 1
+        if g <= 5: return 2
+        if g <= 15: return 3
+        if g <= 50: return 4
+        if g <= 200: return 5
+        return 6
+
+    fi_to_gbin: dict[int, int] = {}
+    pool_by_bin: dict[int, list[int]] = defaultdict(list)
+    for fi_v, ng_v in zip(fs_fi.tolist(), fs_ng.tolist()):
+        fid_v = fi_to_fid.get(fi_v)
+        if fid_v is None or fid_v in ban_all or fid_v in antifam_set:
+            continue
+        gb = anc_gbin(int(ng_v or 1))
+        fi_to_gbin[fi_v] = gb
+        pool_by_bin[gb].append(fi_v)
+
+    anc_by_bin: dict[int, list[tuple[int, str]]] = defaultdict(list)
+    for (fi, fid) in sorted(fam_to_labels.keys()):
+        anc_by_bin[fi_to_gbin.get(fi, 0)].append((fi, fid))
+
+    rng_p = np.random.default_rng(2026121103)
+    p_fi, p_id, p_sys, p_db = [], [], [], []
+    for gb in sorted(anc_by_bin.keys()):
+        anc_list = anc_by_bin[gb]
+        pool = pool_by_bin[gb]
+        assert len(pool) >= len(anc_list), f"Pool too small in bin {gb}: {len(pool)} < {len(anc_list)}"
+        chosen_idx = rng_p.choice(len(pool), size=len(anc_list), replace=False)
+        for (old_fi, old_fid), c_i in zip(anc_list, chosen_idx.tolist()):
+            new_fi = pool[c_i]
+            new_fid = fi_to_fid[new_fi]
+            for st in sorted(fam_to_labels[(old_fi, old_fid)]):
+                p_fi.append(new_fi)
+                p_id.append(new_fid)
+                p_sys.append(st)
+                p_db.append(st.split(":", 1)[0])
+    assert len(p_fi) == len(a_fi), f"Permuted anchor row mismatch: {len(p_fi)} != {len(a_fi)}"
+    anc_perm_pq = S3_WORK / "s3_masked_anchors_perm.parquet"
+    pq.write_table(
+        pa.table({
+            "fam_int": pa.array(p_fi, type=pa.int32()),
+            "fam_id": pa.array(p_id, type=pa.string()),
+            "system_type": pa.array(p_sys, type=pa.string()),
+            "db": pa.array(p_db, type=pa.string()),
+        }),
+        anc_perm_pq,
+        compression="zstd",
+    )
+    del fi_to_fid, fi_to_gbin, pool_by_bin, antifam_set
+
     info = {
         "n_anchor_families_clean": len(fam_to_labels),
         "n_anchor_family_system_rows": len(a_fi),
         "n_distinct_system_types": len(set(a_sys)),
         "n_dev_strict_labeled": len(dev_strict_truth),
     }
-    print(f"  Clean masked anchors: {info}", flush=True)
-    return anc_pq, dev_strict_truth, has_own_hit_fams, info
+    print(f"  Clean masked anchors (+ catalog-wide genus-bin anc_perm): {info}", flush=True)
+    return anc_pq, anc_perm_pq, dev_strict_truth, has_own_hit_fams, info
 
 
 def run_s3_lineage_synteny_arm_sql(arm_name: str, graph_pq: Path, anc_tbl: str, trans_tbl: str, out_cand_pq: Path) -> str:
@@ -442,6 +507,8 @@ def featurize(tbl: pa.Table) -> np.ndarray:
 def main() -> None:
     t0 = time.time()
     S3_WORK.mkdir(parents=True, exist_ok=True)
+    for stale in S3_WORK.glob("_tmp_ddb_*"):
+        shutil.rmtree(stale, ignore_errors=True)
     ddb_tmp = S3_WORK / f"_tmp_ddb_{int(time.time())}"
     ddb_tmp.mkdir(parents=True, exist_ok=True)
 
@@ -461,8 +528,8 @@ def main() -> None:
                     sys_sealed_set.add(r["fam_id"])
         assert sys_sealed_set.issubset(ban_all), "All targets_systems sealed rows MUST be in ban_all!"
 
-        # 1. Build strictly masked anchor table
-        anc_pq, dev_strict_truth, has_own_hit_fams, anc_info = build_masked_anchors(ddb_tmp, ban_all, dev_vocab, sys_dev_set)
+        # 1. Build strictly masked anchor table + catalog-wide genus-bin-matched permuted anchors
+        anc_pq, anc_perm_pq, dev_strict_truth, has_own_hit_fams, anc_info = build_masked_anchors(ddb_tmp, ban_all, dev_vocab, sys_dev_set)
 
         # 2. Extract 4-arm candidates for `s3_lineage_synteny` via DuckDB (including 5-fold dev-masked OOF!)
         print("=== [S3 2/4] Extracting 4-arm genus-synteny candidates + 5-fold dev OOF ===", flush=True)
@@ -510,38 +577,8 @@ FROM pairs p INNER JOIN tot t ON p.nb_sys = t.nb_sys
 WHERE p.cnt >= 3 AND (p.sw / (t.tot_sw + 3.0)) >= 0.03
 QUALIFY ROW_NUMBER() OVER (PARTITION BY p.nb_sys ORDER BY p.sw DESC) <= 25;
 
--- Label-permuted anchors: assign the 2.67M anchor label-sets to RANDOM non-banned catalog families
--- matched by genus-count decile (across ALL non-banned fam_stats families, NOT only among existing anchors!),
--- so label_permuted truly tests BOTH system detection AND system-type specificity on the real op60 graph!
-CREATE TEMP TABLE nonbanned_cat_dec AS
-SELECT fs.fam_int, NTILE(10) OVER (ORDER BY COALESCE(fs.n_genera, 1), fs.fam_int) AS gd
-FROM fam_stats fs
-INNER JOIN fam_vocab v ON fs.fam_int = v.fam_int
-WHERE v.fam_id NOT IN (SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet'))
-  AND v.fam_id NOT IN (SELECT fam_id FROM read_parquet('{SHARED}/antifam_all.parquet'));
-
-CREATE TEMP TABLE anc_dec AS
-SELECT u.fam_int, COALESCE(cd.gd, 1) AS gd
-FROM (SELECT DISTINCT fam_int FROM anc_real) u
-LEFT JOIN nonbanned_cat_dec cd ON u.fam_int = cd.fam_int;
-
-CREATE TEMP TABLE anc_perm_map AS
-WITH o AS (
-    SELECT fam_int, gd, ROW_NUMBER() OVER (PARTITION BY gd ORDER BY fam_int) AS rn
-    FROM anc_dec
-),
-s AS (
-    SELECT fam_int AS new_fi, gd, ROW_NUMBER() OVER (PARTITION BY gd ORDER BY hash(fam_int, 2026121103::BIGINT), fam_int) AS rn
-    FROM nonbanned_cat_dec
-)
-SELECT o.fam_int AS old_fi, s.new_fi
-FROM o INNER JOIN s ON o.gd = s.gd AND o.rn = s.rn;
-
-CREATE TEMP TABLE anc_perm AS
-SELECT m.new_fi AS fam_int, v.fam_id, a.system_type, a.db
-FROM anc_real a
-INNER JOIN anc_perm_map m ON a.fam_int = m.old_fi
-INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
+-- Pre-built catalog-wide genus-bin-matched label-permuted anchors (0.1s read!)
+CREATE TEMP TABLE anc_perm AS SELECT fam_int, fam_id, system_type, db FROM read_parquet('{anc_perm_pq}');
 
 {run_s3_lineage_synteny_arm_sql("s3_lineage_synteny_real", SHARED / "neighbour_graph_3arm_real.parquet", "anc_real", "trans_real", p_real)}
 {run_s3_lineage_synteny_arm_sql("s3_lineage_synteny_contig_scrambled", SHARED / "neighbour_graph_3arm_contig_scrambled.parquet", "anc_real", "trans_real", p_cscr)}
