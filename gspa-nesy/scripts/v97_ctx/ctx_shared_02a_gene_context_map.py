@@ -224,7 +224,7 @@ COPY (
             l.g_idx, l.lineage_idx, l.genus_idx, l.phylum_idx,
             l.f2 AS fL, l.f1 AS focal, l.f0 AS fR,
             CASE WHEN l.s2 = '+' THEN 1 ELSE -1 END AS dL,
-            CASE WHEN l.s0 = '+' THEN 1 ELSE -1 END AS dR
+            CASE WHEN l.strand = '+' THEN 1 ELSE -1 END AS dR
         FROM lagged l
         INNER JOIN sc_fams sL ON l.g_idx = sL.g_idx AND l.f2 = sL.fam_int
         INNER JOIN sc_fams sR ON l.g_idx = sR.g_idx AND l.f0 = sR.fam_int
@@ -273,7 +273,11 @@ def main() -> None:
     flanks_scr = WORK / "flanks_scrambled" / f"s{shard_id:02d}"
     pres_lin = WORK / "presence_lineage" / f"s{shard_id:02d}"
     pres_gen = WORK / "presence_genome"
-    for d in (pairs_real, pairs_scr, flanks_real, flanks_scr, pres_lin, pres_gen, WORK / "receipts"):
+    for d in (pairs_real, pairs_scr, flanks_real, flanks_scr, pres_lin):
+        if d.exists():
+            shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True, exist_ok=True)
+    for d in (pres_gen, WORK / "receipts"):
         d.mkdir(parents=True, exist_ok=True)
 
     try:
