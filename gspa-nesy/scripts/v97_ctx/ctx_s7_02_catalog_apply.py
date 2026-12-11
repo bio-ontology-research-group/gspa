@@ -189,6 +189,7 @@ def main() -> None:
         sum_aspect_tsv = shm_dir / "sum_aspect.tsv"
         sum_cohort_tsv = shm_dir / "sum_cohort.tsv"
         sum_stratum_tsv = shm_dir / "sum_stratum.tsv"
+        sum_t2_tsv = shm_dir / "sum_t2_singletons.tsv"
 
         sql = f"""
 SET threads = 128;
@@ -236,11 +237,33 @@ SELECT DISTINCT c.fam_id, fv.fam_int
 FROM v95_rule_calls c
 INNER JOIN fam_vocab fv ON c.fam_id = fv.fam_id;
 
--- Genome presence of triggered multi-gene families from shared/fam_genome_presence_s5.parquet (fams >= 5 genomes)
-CREATE TEMP TABLE trig_fg AS
+-- Genome presence of triggered multi-gene families:
+--   1. Exact genome-level presence for >= 5 genome families from fam_genome_presence_s5.parquet
+--   2. Exact lineage-level presence for 2..4 genome families from fam_lineage_presence_ge2.parquet (mapped via representative genome per lineage)
+--   so ALL multi-gene families (n_genomes >= 2, Core + Tier1 + RAK-PR) are covered; Tier 2 singletons (1 genome -> single-genus)
+--   are counted explicitly in tier2_singleton_rule_calls below!
+CREATE TEMP TABLE trig_fg_ge5 AS
 SELECT p.fam_int, p.g_idx
 FROM read_parquet('{SHARED}/fam_genome_presence_s5.parquet') p
 INNER JOIN trig_fams t ON p.fam_int = t.fam_int;
+
+CREATE TEMP TABLE lin_rep_g AS
+SELECT lineage_idx, MIN(g_idx)::INTEGER AS g_idx
+FROM gmeta
+GROUP BY lineage_idx;
+
+CREATE TEMP TABLE trig_fg_lt5 AS
+SELECT p.fam_int, lr.g_idx
+FROM read_parquet('{SHARED}/fam_lineage_presence_ge2.parquet') p
+INNER JOIN trig_fams t ON p.fam_int = t.fam_int
+INNER JOIN fam_stats fs ON t.fam_int = fs.fam_int
+INNER JOIN lin_rep_g lr ON p.lineage_idx = lr.lineage_idx
+WHERE fs.n_genomes < 5;
+
+CREATE TEMP TABLE trig_fg AS
+SELECT fam_int, g_idx FROM trig_fg_ge5
+UNION ALL
+SELECT fam_int, g_idx FROM trig_fg_lt5;
 
 -- Compute violating counts per (arm, fam_id, rule_id, go_id) across ALL 3 arms!
 -- Arms:
@@ -370,18 +393,30 @@ COPY (
     GROUP BY 1, 2
     ORDER BY 1, 2
 ) TO '{sum_cohort_tsv}' (HEADER true, DELIMITER '\t');
+
+-- Explicit count of Tier-2 singletons (1 genome -> single-genus, excluded from headline) carrying rule GO terms
+COPY (
+    SELECT rule_arm, rule_id, go_aspect,
+           COUNT(*)::BIGINT AS n_t2_singleton_calls_ge50,
+           COUNT(*) FILTER (WHERE prob >= 0.70)::BIGINT AS n_t2_singleton_calls_ge70
+    FROM v95_rule_calls
+    WHERE pred_table = 'V95_TIER2_85p14M'
+    GROUP BY 1, 2, 3
+    ORDER BY 1, 2, 3
+) TO '{sum_t2_tsv}' (HEADER true, DELIMITER '\t');
 """
         subprocess.run([DUCKDB, ":memory:"], input=sql.encode(), check=True)
 
         audit = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "wall_seconds": round(time.time() - t0, 2),
-            "note": "Catalog application over multi-gene families (>= 5 genomes in fam_genome_presence_s5); holdout evaluation NEVER run by implementer (scorer runs frozen s7_apply_rules_to_predictions.py once post-freeze).",
+            "note": "Catalog application over ALL multi-gene families (n_genomes >= 5 exact genome presence + 2..4 genomes lineage presence across Core/Tier1/RAK-PR; Tier-2 singletons counted separately as single-genus out-of-headline); holdout evaluation NEVER run by implementer (scorer runs frozen s7_apply_rules_to_predictions.py once post-freeze).",
             "genome_rule_forbid_counts": {f"{k[0]}|{k[1]}": v for k, v in sorted(n_forbid_by_rule.items())},
             "summary_by_arm_rule": list(csv.DictReader(open(sum_arm_rule_tsv), delimiter="\t")),
             "summary_by_arm_aspect_ge2gen": list(csv.DictReader(open(sum_aspect_tsv), delimiter="\t")),
             "summary_by_arm_stratum_ge2gen": list(csv.DictReader(open(sum_stratum_tsv), delimiter="\t")),
             "summary_by_cont_bin_ge70": list(csv.DictReader(open(sum_cohort_tsv), delimiter="\t")),
+            "tier2_singleton_rule_go_calls": list(csv.DictReader(open(sum_t2_tsv), delimiter="\t")),
             "output_parquet": {
                 "path": str(out_fam_pq),
                 "bytes": out_fam_pq.stat().st_size,

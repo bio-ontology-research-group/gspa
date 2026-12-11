@@ -240,14 +240,26 @@ def main() -> None:
     # (100% textbook prokaryotic taxonomy, ZERO derivation from GSPA or held-out proteins!)
     trait_rule_specs = [
         {
-            "rule_id": "TRAIT_MONODERM_BACTERIA_NO_OM_LPS",
-            "rule_family": "OUTER_MEMBRANE_YES_NO",
+            "rule_id": "TRAIT_MONODERM_NO_LPS",
+            "rule_family": "OUTER_MEMBRANE_LPS",
             "constraint_type": "never_in_taxon",
-            "taxon_scope": "monoderm_bacteria:p__Bacillota(excl_diderm_classes),p__Actinomycetota,p__Mycoplasmatota",
-            "exception_clades": "c__Negativicutes,c__Halanaerobiia,c__Limnochordia,c__UBA4882,c__Dethiobacteria,c__Moorellia",
-            # Outer membrane (GO:0009279), LPS biosynthetic process (GO:0009103),
-            # LPS transport (GO:0015920), outer membrane assembly (GO:0043165) — strictly OM/LPS, never plasma membrane!
-            "roots": {"GO:0009103", "GO:0015920", "GO:0009279", "GO:0043165"},
+            "taxon_scope": "monoderm_bacteria_and_actinomycetota:p__Bacillota(excl_diderm_classes),p__Actinomycetota,p__Mycoplasmatota",
+            "exception_clades": "c__Negativicutes,c__Halanaerobiia,c__Limnochordia,c__UBA4882,c__Dethiobacteria,c__Moorellia,c__Desulfitobacteriia",
+            # LPS biosynthetic process (GO:0009103) & LPS transport (GO:0015920) — absent in ALL monoderm bacteria
+            # AND absent in Actinomycetota (even o__Mycobacteriales mycomembrane lacks lipopolysaccharide!).
+            "roots": {"GO:0009103", "GO:0015920"},
+            "exclude_name_substrings": [],
+        },
+        {
+            "rule_id": "TRAIT_MONODERM_NO_OUTER_MEMBRANE",
+            "rule_family": "OUTER_MEMBRANE_STRUCTURE",
+            "constraint_type": "never_in_taxon",
+            "taxon_scope": "monoderm_bacteria_excl_mycobacteriales:p__Bacillota(excl_diderm_classes),p__Actinomycetota(excl_o__Mycobacteriales),p__Mycoplasmatota",
+            "exception_clades": "c__Negativicutes,c__Halanaerobiia,c__Limnochordia,c__UBA4882,c__Dethiobacteria,c__Moorellia,c__Desulfitobacteriia,o__Mycobacteriales(NCBI:85007)",
+            # Cell outer membrane (GO:0009279) & outer membrane assembly (GO:0043165) — explicitly exempts
+            # o__Mycobacteriales (Mycobacterium/Corynebacterium/Nocardia mycomembrane; Hoffmann 2008 PNAS, Zuber 2008 JBact)
+            # AND diderm Bacillota classes (Antunes 2016, Taib 2020, Megrian 2020)!
+            "roots": {"GO:0009279", "GO:0043165"},
             "exclude_name_substrings": [],
         },
         {

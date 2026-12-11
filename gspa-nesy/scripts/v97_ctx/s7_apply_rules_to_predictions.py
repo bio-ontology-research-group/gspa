@@ -34,6 +34,7 @@ NCBI_CLADE_ROOTS = {
     "p__Cyanobacteriota": 1117,
     "p__Bacillota": 1239,            # Firmicutes / Bacillota
     "p__Actinomycetota": 201174,     # Actinobacteria / Actinomycetota
+    "o__Mycobacteriales": 85007,     # Corynebacteriales / Mycobacteriales (mycomembrane diderm exception; Hoffmann 2008 PNAS)
     "p__Mycoplasmatota": 544448,     # Tenericutes / Mycoplasmatota
     "c__Mollicutes": 31969,
     "o__Mycoplasmatales": 2085,
@@ -144,11 +145,25 @@ def is_forbidden_gtdb(
             return False
         return phylum_norm != "p__Cyanobacteriota"
 
-    if rule_id == "TRAIT_MONODERM_BACTERIA_NO_OM_LPS":
-        # Never in monoderm bacteria (strictly sub-domain within Bacteria!)
+    if rule_id == "TRAIT_MONODERM_NO_LPS":
+        # LPS is absent in ALL monoderm bacteria AND all Actinomycetota (even o__Mycobacteriales mycomembrane lacks LPS!)
         if domain != "d__Bacteria":
             return False
         if phylum_norm == "p__Actinomycetota" or phylum_norm == "p__Mycoplasmatota":
+            return True
+        if phylum_norm == "p__Bacillota":
+            return class_gtdb not in GTDB_BACILLOTA_DIDERM_EXCEPTIONS
+        if order_gtdb == "o__Mycoplasmatales" or family_gtdb == "f__Mycoplasmataceae":
+            return True
+        return False
+
+    if rule_id == "TRAIT_MONODERM_NO_OUTER_MEMBRANE":
+        # Cell outer membrane is absent in monoderm bacteria EXCEPT o__Mycobacteriales (mycomembrane!) and diderm Bacillota!
+        if domain != "d__Bacteria":
+            return False
+        if phylum_norm == "p__Actinomycetota":
+            return order_gtdb != "o__Mycobacteriales"
+        if phylum_norm == "p__Mycoplasmatota":
             return True
         if phylum_norm == "p__Bacillota":
             return class_gtdb not in GTDB_BACILLOTA_DIDERM_EXCEPTIONS
@@ -194,10 +209,23 @@ def is_forbidden_ncbi_lineage(rule_id: str, lineage_taxids: set[int]) -> bool:
     if rule_id in ("OFFICIAL_ONLY_IN_TAXON_NCBITaxon_1117", "OFFICIAL_ONLY_IN_TAXON_NCBITaxon_Union_0000002", "TRAIT_OXYGENIC_PHOTO_CYANOBACT_ONLY"):
         return 1117 not in lineage_taxids
 
-    if rule_id == "TRAIT_MONODERM_BACTERIA_NO_OM_LPS":
+    if rule_id == "TRAIT_MONODERM_NO_LPS":
         if not is_bact:
             return False
         if 201174 in lineage_taxids or 544448 in lineage_taxids or 31969 in lineage_taxids or 2085 in lineage_taxids:
+            return True
+        if 1239 in lineage_taxids:
+            diderm_exc = {909932, 53433, 1737404, 2916638, 186801, 44260}
+            return not bool(lineage_taxids & diderm_exc)
+        return False
+
+    if rule_id == "TRAIT_MONODERM_NO_OUTER_MEMBRANE":
+        if not is_bact:
+            return False
+        if 201174 in lineage_taxids:
+            # Exempt o__Mycobacteriales / Corynebacteriales (NCBI 85007: Mycobacterium, Corynebacterium, Nocardia mycomembrane)
+            return 85007 not in lineage_taxids
+        if 544448 in lineage_taxids or 31969 in lineage_taxids or 2085 in lineage_taxids:
             return True
         if 1239 in lineage_taxids:
             diderm_exc = {909932, 53433, 1737404, 2916638, 186801, 44260}
