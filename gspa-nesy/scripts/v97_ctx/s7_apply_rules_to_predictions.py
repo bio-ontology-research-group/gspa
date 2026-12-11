@@ -55,7 +55,7 @@ NCBI_VERIFIED_TAXID_NAMES: dict[int, str] = {
     36853: "Desulfitobacterium",
     # Documented methanogenic archaeal phyla / classes / orders:
     28890: "Methanobacteriota (syn. Euryarchaeota)",
-    28889: "Thermoproteota (syn. Candidatus Korarchaeota)",
+    28889: "Thermoproteota",
     3100166: "Halobacteriota",
     2283796: "Thermoplasmatota",
     3342163: "Candidatus Korarchaeia",

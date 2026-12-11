@@ -394,7 +394,7 @@ SET temp_directory = '{ddb_tmp}';
 
 CREATE TEMP TABLE ban_all AS SELECT fam_id FROM read_parquet('{SHARED}/banlist_all_165902.parquet');
 CREATE TEMP TABLE tier_err AS SELECT * FROM read_csv('{err_rows_tsv}', delim='\t', header=true);
-CREATE TEMP TABLE seq_base AS SELECT fam_id, top_v95_mf_go, n_v95_mf_ia2_ge50, has_layerB_ec4_default_display FROM read_parquet('{SHARED}/v95_seq_baseline_nonbanned.parquet');
+CREATE TEMP TABLE seq_base AS SELECT fam_id, top_v95_mf_go, n_v95_mf_ia2_ge50, v961_has_ec4 FROM read_parquet('{SHARED}/v95_seq_baseline_nonbanned.parquet');
 CREATE TEMP TABLE go_dag AS
 SELECT column0 AS child_go, column1 AS anc_go
 FROM read_csv('{SHARED}/refs_ctx/go-dag.tsv', delim='\t', header=false, skip=1, quote='', escape='', columns={{'column0':'VARCHAR','column1':'VARCHAR'}});
@@ -414,7 +414,7 @@ COPY (
         CASE WHEN b.fam_id IS NOT NULL THEN NULL
              WHEN sb.top_v95_mf_go IS NOT NULL THEN sb.top_v95_mf_go ELSE 'none' END AS seq_only_call,
         CASE WHEN b.fam_id IS NOT NULL THEN 'REDACTED_EVAL_SET'
-             WHEN f.statement_kind = 'EC4' AND COALESCE(sb.has_layerB_ec4_default_display, false) THEN 'confirms_or_overlaps_ec4'
+             WHEN f.statement_kind = 'EC4' AND COALESCE(sb.v961_has_ec4, false) THEN 'confirms_or_overlaps_ec4'
              WHEN sb.n_v95_mf_ia2_ge50 IS NULL OR sb.n_v95_mf_ia2_ge50 = 0 THEN 'new'
              WHEN f.statement_kind = 'GO_MF' AND (sb.top_v95_mf_go = f.statement OR d_conf.child_go IS NOT NULL) THEN 'confirms'
              WHEN f.statement_kind = 'GO_MF' AND d_spec.child_go IS NOT NULL THEN 'more_specific'

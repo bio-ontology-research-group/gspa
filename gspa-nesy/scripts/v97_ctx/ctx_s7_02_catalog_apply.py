@@ -198,7 +198,11 @@ COPY (
         sum_arm_rule_tsv = shm_dir / "sum_arm_rule.tsv"
         sum_aspect_tsv = shm_dir / "sum_aspect.tsv"
         sum_stratum_tsv = shm_dir / "sum_stratum.tsv"
-        sum_cohort_tsv = shm_dir / "sum_cohort.tsv"
+        sum_cohort_ge2gen_tsv = shm_dir / "sum_cohort_ge2gen.tsv"
+        sum_cohort_all_tsv = shm_dir / "sum_cohort_all.tsv"
+        sum_baseline_cont_tsv = shm_dir / "sum_baseline_cont.tsv"
+        sum_dropped_tsv = shm_dir / "sum_dropped.tsv"
+        sum_cutoff_cmp_tsv = shm_dir / "sum_cutoff_cmp.tsv"
 
         arm_union_sql = "\n    UNION ALL ".join(
             [
@@ -322,8 +326,12 @@ SELECT
         ELSE 'T3_MIXED_LINEAGE_FLAG_ONLY'
     END AS tier,
     CASE
-        WHEN v.n_genera_viol >= 2 AND (v.n_genera_viol::DOUBLE / GREATEST(COALESCE(fs.n_genera, v.n_genera_viol), 1)) >= 0.80
-             AND (c.source_provenance = 'OFFICIAL_GO_TAXON_CONSTRAINT' OR v.hq_lowcontam_genera_viol >= 2)
+        WHEN v.n_genera_viol >= 2 AND c.source_provenance = 'OFFICIAL_GO_TAXON_CONSTRAINT'
+             AND (v.n_genera_viol::DOUBLE / GREATEST(COALESCE(fs.n_genera, v.n_genera_viol), 1)) >= 0.80
+        THEN 'remove'
+        WHEN v.n_genera_viol >= 2 AND c.source_provenance != 'OFFICIAL_GO_TAXON_CONSTRAINT'
+             AND (v.n_genera_viol::DOUBLE / GREATEST(COALESCE(fs.n_genera, v.n_genera_viol), 1)) >= 0.90
+             AND v.hq_lowcontam_genera_viol >= 2
         THEN 'remove'
         ELSE 'flag'
     END AS recommended_action
@@ -375,30 +383,101 @@ COPY (
            SUM(n_g_cont_gt5)::BIGINT AS cont_gt_5pct,
            SUM(n_g_cont_unass)::BIGINT AS cont_unassessed
     FROM read_parquet('{out_fam_pq}')
+    WHERE v95_prob >= 0.70 AND NOT is_single_genus
+    GROUP BY 1, 2, 3
+    ORDER BY 1, 2, 3
+) TO '{sum_cohort_ge2gen_tsv}' (HEADER true, DELIMITER '\t');
+
+COPY (
+    SELECT rule_set, arm, rule_id,
+           SUM(n_g_cont_le1)::BIGINT AS cont_le_1pct,
+           SUM(n_g_cont_1_5)::BIGINT AS cont_1_to_5pct,
+           SUM(n_g_cont_gt5)::BIGINT AS cont_gt_5pct,
+           SUM(n_g_cont_unass)::BIGINT AS cont_unassessed
+    FROM read_parquet('{out_fam_pq}')
     WHERE v95_prob >= 0.70
     GROUP BY 1, 2, 3
     ORDER BY 1, 2, 3
-) TO '{sum_cohort_tsv}' (HEADER true, DELIMITER '\t');
+) TO '{sum_cohort_all_tsv}' (HEADER true, DELIMITER '\t');
+
+-- Exact Bacillota + Actinomycetota genome contamination baseline (Change 5!)
+COPY (
+    SELECT
+        CASE
+            WHEN contamination < 0 THEN 'unassessed'
+            WHEN contamination <= 1.0 THEN 'cont_le_1pct'
+            WHEN contamination <= 5.0 THEN 'cont_1_to_5pct'
+            ELSE 'cont_gt_5pct'
+        END AS cont_bin,
+        COUNT(*)::BIGINT AS n_genomes_bacillota_actino
+    FROM read_parquet('{SHARED}/lineage_and_habitat_477k.parquet')
+    WHERE phylum_norm IN ('p__Bacillota', 'p__Bacillota_A', 'p__Bacillota_B', 'p__Bacillota_C', 'p__Bacillota_D', 'p__Bacillota_E', 'p__Bacillota_F', 'p__Bacillota_G', 'p__Bacillota_H', 'p__Bacillota_I', 'p__Actinomycetota')
+    GROUP BY 1 ORDER BY 1
+) TO '{sum_baseline_cont_tsv}' (HEADER true, DELIMITER '\t');
+
+-- Exact dropped single-genome / unmapped family counts per table for real v2_split rule terms (Change 4!)
+COPY (
+    WITH real_calls AS (
+        SELECT DISTINCT pred_table, fam_id
+        FROM v95_rule_calls
+        WHERE rule_set = 'v2_split' AND rule_arm = 'real'
+    ),
+    checked AS (
+        SELECT DISTINCT fam_id FROM trig_fg t INNER JOIN fam_vocab fv ON t.fam_int = fv.fam_int
+    )
+    SELECT
+        r.pred_table,
+        COUNT(*)::BIGINT AS n_fams_with_real_rule_term_ge50,
+        COUNT(*) FILTER (WHERE c.fam_id IS NOT NULL)::BIGINT AS n_fams_checked_with_lineage,
+        COUNT(*) FILTER (WHERE c.fam_id IS NULL)::BIGINT AS n_fams_dropped_no_lineage_or_singleton
+    FROM real_calls r
+    LEFT JOIN checked c ON r.fam_id = c.fam_id
+    GROUP BY 1 ORDER BY 1
+) TO '{sum_dropped_tsv}' (HEADER true, DELIMITER '\t');
+
+-- Report BOTH 0.90 (canonical consistent cut-off) and 0.80 (legacy action cut-off) removal counts side-by-side (Change 3!)
+COPY (
+    SELECT
+        rule_set, arm,
+        COUNT(*) FILTER (WHERE recommended_action = 'remove')::BIGINT AS n_remove_consistent_090_trait_080_off,
+        COUNT(*) FILTER (WHERE NOT is_single_genus AND frac_genera_violating >= 0.80
+                         AND (source_provenance = 'OFFICIAL_GO_TAXON_CONSTRAINT' OR hq_lowcontam_genera_viol >= 2))::BIGINT AS n_remove_legacy_080_all,
+        COUNT(*) FILTER (WHERE recommended_action = 'remove' AND tier NOT IN ('T1_OFFICIAL_REMOVE', 'T1_TRAIT_REMOVE_HQ_GENOME_BACKED'))::BIGINT AS n_action_tier_mismatch
+    FROM read_parquet('{out_fam_pq}')
+    WHERE arm IN ('real', 'wrong_lineage_control')
+    GROUP BY 1, 2 ORDER BY 1, 2
+) TO '{sum_cutoff_cmp_tsv}' (HEADER true, DELIMITER '\t');
 """
         subprocess.run([DUCKDB, ":memory:"], input=sql.encode(), check=True)
+        cutoff_rows = list(csv.DictReader(open(sum_cutoff_cmp_tsv), delimiter="\t"))
+        for r in cutoff_rows:
+            assert int(r["n_action_tier_mismatch"]) == 0, f"Action/tier mismatch: {r}"
 
         audit = {
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "wall_seconds": round(time.time() - t0, 2),
             "scope_note": (
                 "Evaluates BOTH v1_combined (commit a3c9805e) and v2_split (Mycobacteriales + Desulfitobacteriia split) "
-                "over ALL multi-gene families (Core 16.7M, Tier1 38.35M, RAK-PR 72K; n_genomes >= 5 exact genome presence + "
-                "2..4 genomes exact lineage presence across 477,050 catalog metadata / 477,049 gene-bearing genomes). "
-                "The 85.14M Tier-2 single-genome sequences (V95_TIER2_85p14M) are NOT covered by this lineage check "
-                "(singletons carry fam_id='' in all_v8_genes and are single-genus by definition, outside Change A headline). "
-                "Action thresholds (0.80 / 0.90 / 0.50) are fixed pre-specified rules, not tuned on dev; no stated_error_dev column. "
+                "over multi-gene families with >= 2 genomes/lineages across V95_CORE_16p7M, V95_TIER1_38p35M, and V951_RAKPR_72K "
+                "(477,050 catalog metadata / 477,049 gene-bearing genomes). Single-genome entries in those tables (which lack a "
+                "multi-genome lineage presence row) and the 85.14M Tier-2 single-genome sequences (V95_TIER2_85p14M) are NOT "
+                "checked by this lineage filter (exact dropped counts per table in `dropped_single_genome_fams_per_table`). "
+                "Three rules (TRAIT_ENDOSPORE_BACILLOTA_ONLY, TRAIT_METHANOGENESIS_METHANOGEN_CLADES_ONLY, "
+                "OFFICIAL_ONLY_IN_TAXON_NCBITaxon_1117) have 0 called terms >= 0.50 in ALL arms including controls and are "
+                "therefore UNTESTED on the catalog ('0 violations' is not evidence that v9.5 respects those boundaries). "
+                "Action thresholds (0.80 official GO, 0.90 + >=2 hq_lowcontam_genera_viol trait rules; single consistent cut-off "
+                "with 0 action/tier mismatches) are fixed pre-specified rules, not tuned on dev; no stated_error_dev column. "
                 "Holdout evaluation NEVER run by implementer (scorer runs frozen s7_apply_rules_to_predictions.py once per rule set)."
             ),
             "genome_rule_forbid_counts": {f"{k[0]}|{k[1]}": v for k, v in sorted(n_forbid_by_rule.items())},
+            "remove_cutoff_090_vs_080_check": cutoff_rows,
+            "dropped_single_genome_fams_per_table": list(csv.DictReader(open(sum_dropped_tsv), delimiter="\t")),
+            "bacillota_actinomycetota_cont_baseline": list(csv.DictReader(open(sum_baseline_cont_tsv), delimiter="\t")),
             "summary_by_arm_rule": list(csv.DictReader(open(sum_arm_rule_tsv), delimiter="\t")),
             "summary_by_arm_aspect_ge2gen": list(csv.DictReader(open(sum_aspect_tsv), delimiter="\t")),
             "summary_by_arm_stratum_ge2gen": list(csv.DictReader(open(sum_stratum_tsv), delimiter="\t")),
-            "summary_by_cont_bin_ge70": list(csv.DictReader(open(sum_cohort_tsv), delimiter="\t")),
+            "summary_by_cont_bin_ge70_ge2gen": list(csv.DictReader(open(sum_cohort_ge2gen_tsv), delimiter="\t")),
+            "summary_by_cont_bin_ge70_all_genera": list(csv.DictReader(open(sum_cohort_all_tsv), delimiter="\t")),
             "output_parquet": {
                 "path": str(out_fam_pq),
                 "bytes": out_fam_pq.stat().st_size,

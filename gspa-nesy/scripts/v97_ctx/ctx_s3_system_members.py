@@ -655,8 +655,8 @@ INNER JOIN fam_vocab v ON m.new_fi = v.fam_int;
 
         # 4. Score ALL 4 arms of `s3_lineage_synteny` AND also include unchanged `b4a_rules` arm!
         print("=== [S3 4/4] Scoring all 4 s3_lineage_synteny arms + unchanged b4a_rules baseline ===", flush=True)
-        sb_tbl = pq.read_table(SHARED / "v95_seq_baseline_nonbanned.parquet", columns=["fam_id", "has_layerB_systems_default_display", "n_v95_bp_ia2_ge50"])
-        sb_has_v96_sys = {f for f, h in zip(sb_tbl["fam_id"].to_pylist(), sb_tbl["has_layerB_systems_default_display"].to_pylist()) if h}
+        sb_tbl = pq.read_table(SHARED / "v95_seq_baseline_nonbanned.parquet", columns=["fam_id", "v961_has_systems", "n_v95_bp_ia2_ge50"])
+        sb_has_v96_sys = {f for f, h in zip(sb_tbl["fam_id"].to_pylist(), sb_tbl["v961_has_systems"].to_pylist()) if h}
         sb_has_bp = {f for f, n in zip(sb_tbl["fam_id"].to_pylist(), sb_tbl["n_v95_bp_ia2_ge50"].to_pylist()) if (n or 0) > 0}
         del sb_tbl
 
