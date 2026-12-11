@@ -156,7 +156,8 @@ FROM nb_pairs n
 FULL OUTER JOIN fl_pairs f ON n.fam_a = f.fam_a AND n.fam_b = f.fam_b
 INNER JOIN fstats fa ON COALESCE(n.fam_a, f.fam_a) = fa.fam_int
 INNER JOIN fstats fb ON COALESCE(n.fam_b, f.fam_b) = fb.fam_int
-LEFT ANTI JOIN w4_excl w ON COALESCE(n.fam_a, f.fam_a) = w.fam_a AND COALESCE(n.fam_b, f.fam_b) = w.fam_b;
+LEFT JOIN w4_excl w ON COALESCE(n.fam_a, f.fam_a) = w.fam_a AND COALESCE(n.fam_b, f.fam_b) = w.fam_b
+WHERE w.fam_a IS NULL;
 
 -- Keep top-40 strongest candidates per fam_a (prevents giant paralog families from blowing up anti-co-occurrence)
 COPY (
