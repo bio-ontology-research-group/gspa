@@ -13,6 +13,7 @@ ALL 882 named ATB species with >= 20 HQ genomes):
 """
 from __future__ import annotations
 
+import csv
 import gzip
 import hashlib
 import io
@@ -26,13 +27,12 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pyrodigal
 
 ATB_ARCH = Path("/project/k10018/allthebacteria/archives")
 S6_WORK = Path("/scratch/project/k10018/gspa-v3/gspa-v9.7-context/s6_within_species/work")
 OUT_DIR = S6_WORK / "genecalls"
+DUCKDB = "/project/k10018/sw/bin/duckdb"
 
 
 def parse_fasta_bytes(raw: bytes) -> list[tuple[str, bytes]]:
@@ -140,17 +140,15 @@ def main() -> None:
     t0 = time.time()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    sel = pq.read_table(S6_WORK / "s6_selected_genomes.parquet")
-    sids = sel["shard_id"].to_pylist()
-    samps = sel["sample"].to_pylist()
-    sps = sel["species"].to_pylist()
-    tars = sel["tar_xz"].to_pylist()
-    fns = sel["filename_in_tar_xz"].to_pylist()
-
+    # Read shard manifest rows via DuckDB CLI (zero pyarrow dependency in gspa-tools env!)
+    q = f"COPY (SELECT sample, species, tar_xz, filename_in_tar_xz FROM read_parquet('{S6_WORK}/s6_selected_genomes.parquet') WHERE shard_id = {shard_id}) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);"
+    res = subprocess.run([DUCKDB, ":memory:", "-c", q], stdout=subprocess.PIPE, text=True, check=True)
     by_tar: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-    for sid, samp, sp, tar_xz, fn in zip(sids, samps, sps, tars, fns):
-        if sid == shard_id:
-            by_tar[tar_xz].append((samp, sp, fn))
+    for line in res.stdout.splitlines():
+        if not line.strip():
+            continue
+        samp, sp, tar_xz, fn = line.split("\t")
+        by_tar[tar_xz].append((samp, sp, fn))
 
     tasks = sorted(by_tar.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     n_target_genomes = sum(len(v) for _, v in tasks)
@@ -178,21 +176,35 @@ def main() -> None:
                     flush=True,
                 )
 
-    # Write genes parquet
+    # Write genes TSV to node-local /dev/shm then pack cleanly to ZSTD Parquet via DuckDB CLI
+    shm_tsv = Path(f"/dev/shm/s6_gc_s{shard_id:02d}_{os.getpid()}.tsv")
     g_pq = OUT_DIR / f"shard_{shard_id:02d}_genes.parquet"
-    tbl = pa.table({
-        "sample": pa.array([r[0] for r in all_genes], type=pa.string()),
-        "species": pa.array([r[1] for r in all_genes], type=pa.string()),
-        "contig_idx": pa.array([r[2] for r in all_genes], type=pa.int32()),
-        "contig_len_genes": pa.array([r[3] for r in all_genes], type=pa.int32()),
-        "pos_in_contig": pa.array([r[4] for r in all_genes], type=pa.int32()),
-        "start_bp": pa.array([r[5] for r in all_genes], type=pa.int32()),
-        "end_bp": pa.array([r[6] for r in all_genes], type=pa.int32()),
-        "strand": pa.array([r[7] for r in all_genes], type=pa.string()),
-        "aa_len": pa.array([r[8] for r in all_genes], type=pa.int32()),
-        "aa_md5": pa.array([r[9] for r in all_genes], type=pa.string()),
-    })
-    pq.write_table(tbl, g_pq, compression="zstd")
+    try:
+        with open(shm_tsv, "wt", buffering=8 << 20) as f:
+            f.write("sample\tspecies\tcontig_idx\tcontig_len_genes\tpos_in_contig\tstart_bp\tend_bp\tstrand\taa_len\taa_md5\n")
+            for r in all_genes:
+                f.write(f"{r[0]}\t{r[1]}\t{r[2]}\t{r[3]}\t{r[4]}\t{r[5]}\t{r[6]}\t{r[7]}\t{r[8]}\t{r[9]}\n")
+        conv_sql = f"""
+        SET threads = 32;
+        COPY (
+            SELECT
+                sample::VARCHAR AS sample,
+                species::VARCHAR AS species,
+                contig_idx::INTEGER AS contig_idx,
+                contig_len_genes::INTEGER AS contig_len_genes,
+                pos_in_contig::INTEGER AS pos_in_contig,
+                start_bp::INTEGER AS start_bp,
+                end_bp::INTEGER AS end_bp,
+                strand::VARCHAR AS strand,
+                aa_len::INTEGER AS aa_len,
+                aa_md5::VARCHAR AS aa_md5
+            FROM read_csv('{shm_tsv}', delim='\t', header=true)
+        ) TO '{g_pq}' (FORMAT PARQUET, COMPRESSION ZSTD);
+        """
+        subprocess.run([DUCKDB, ":memory:"], input=conv_sql.encode(), check=True)
+    finally:
+        if shm_tsv.exists():
+            shm_tsv.unlink()
 
     # Write deduplicated unique protein FASTA
     faa_gz = OUT_DIR / f"shard_{shard_id:02d}_uniq_prots.faa.gz"
