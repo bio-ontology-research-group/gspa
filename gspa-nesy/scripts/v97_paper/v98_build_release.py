@@ -12,7 +12,7 @@ Leaves ALL prior frozen releases and frozen streams 100% UNTOUCHED
   - GSPA v9.7   (/project/k10018/gspa-v3/gspa-v9.7/release/)
   - Frozen W3   (/project/k10018/gspa-v3/gspa-v9.7-paper/frozen/p3_ladder/)
 
-Pre-registered plan (Rev 2 post paper-w1b verdict):
+Pre-registered plan (Rev 3 — release candidate status & on-file authorization):
   /mnt/data2/leechuck/tmp/gspa-v96-coord/plans/paper_w1b.md
 """
 from __future__ import annotations
@@ -152,9 +152,10 @@ def write_manifest(v97_man_sha: str, p3_pq_sha: str) -> dict:
         if p.is_file() and p.name != "MANIFEST.sha256"
     )
     lines = [
-        "# GSPA v9.8 Release Checksum Manifest (SHA-256)\n",
+        "# GSPA v9.8 Release Candidate Checksum Manifest (SHA-256)\n",
+        "# Status: RELEASE CANDIDATE ONLY (GSPA v9.7 remains the approved release; public release is Robert's open decision)\n",
         f"# Generated (UTC): {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n",
-        "# Layer B Release Files under /project/k10018/gspa-v3/gspa-v9.8/release/\n",
+        "# Layer B Release Candidate Files under /project/k10018/gspa-v3/gspa-v9.8/release/\n",
     ]
     file_info = {}
     for p in rel_files:
@@ -714,7 +715,7 @@ def mode_build(keep_shared: bool = False) -> None:
         scratch_shared_cleaned = True
 
     ver_doc = {
-        "release": "GSPA v9.8",
+        "release": "GSPA v9.8 (RELEASE CANDIDATE ONLY; GSPA v9.7 stays the approved release)",
         "built_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": round(time.time() - t0, 2),
         "prior_releases_verified_untouched": {
@@ -789,11 +790,20 @@ def mode_finalize(notes_src: Path) -> None:
     v97_man_sha, v97_shas = verify_prior_release_untouched(V97_REL)
     p3_pq_sha = verify_frozen_p3_untouched()
 
-    ver = json.loads((V98_REL / "v98_release_verification.json").read_text())
+    ver_path = V98_REL / "v98_release_verification.json"
+    ver = json.loads(ver_path.read_text())
     for fn, info in ver["carry_over_tables_verified_bit_for_bit"].items():
         assert sha256_file(V98_REL / fn) == info["sha256"] == v97_shas[fn]
     assert sha256_file(V98_REL / "v98_layerB_pathway_region_kegg_pass2.parquet") == ver["pathway_pass2_table"]["sha256"]
     assert sha256_file(V98_REL / "v98_layerB_summary_by_family.parquet") == ver["summary_index"]["sha256"]
+
+    # Stamp explicit release-candidate status & on-file authorization in v98_release_verification.json
+    # before hashing into MANIFEST.sha256 (all 7 data/index parquets stay 100% untouched!).
+    ver["release"] = "GSPA v9.8 (RELEASE CANDIDATE ONLY; GSPA v9.7 remains the approved release)"
+    ver["status"] = "RELEASE_CANDIDATE_ONLY"
+    ver["authorization_on_file"] = "/mnt/data2/leechuck/tmp/gspa-v96-coord/questions/paper_w1b_auth.answer.md"
+    ver["public_release_decision"] = "OPEN (Robert's decision; GSPA v9.7 stays the approved release)"
+    ver_path.write_text(json.dumps(ver, indent=2) + "\n")
 
     dst_notes = V98_REL / "RELEASE_NOTES.md"
     shutil.copy2(notes_src, dst_notes)
@@ -828,7 +838,7 @@ def mode_finalize(notes_src: Path) -> None:
     assert v96_man_after == v96_man_sha and v961_man_after == v961_man_sha and v97_man_after == v97_man_sha
 
     print(json.dumps({
-        "status": "V98_FINALIZED_WITH_MANIFEST",
+        "status": "V98_RELEASE_CANDIDATE_FINALIZED_WITH_MANIFEST",
         "wall_seconds": round(time.time() - t0, 2),
         "release_dir": str(V98_REL),
         "prior_releases_v96_v961_v97_verified_untouched": True,
