@@ -18,8 +18,8 @@
 | **S2** | Conserved operon neighbours -> process (`KEGG_MODULE`, `GO_BP`) | `s2_neighbours_process/` | `ctx-s2` `GO-WITH-CHANGES` (5/5 applied) | `T1`: `105,564` KEGG / `612,517` GO_BP; `T2`: `71,876` / `518,233` | `contig_scr` `35.2%` KEGG / `31.1%` GO_BP (`34.4%`/`29.4%` on `>=10`-gene contigs); `genome_scr` `0.37%`/`0.78%`; `label_perm` `0`/`4.1%` | `[PENDING SCORER: ctx_s2/result.md]` |
 | **S3** | Multi-anchor system-associated region (no own profile hit) | `s3_system_members/` | `ctx-s3` & `ctx-s3-r2` `GO-WITH-CHANGES` (all applied) | `T1`: `19,749` total (**`4,129` `NO_OWN_PROFILE_HIT` = reach only** vs `7,957.5` expected chance calls) | **Rule 4 NOT passed for gene order** (`contig_scr` keeps `38%` of hidden T1 calls, `25%` type); `genome_scr` `0`, `label_perm` `0` | **SCORED:** Detection `28.7%` (`367/1,278`) at `0.14%` decoys (`7/5,000`); exact type **`30.5%`** (old `v9.6` rules `56.2%`); `"system-associated region"` only |
 | **S4** | Physical complexes (`overlap/<=10 nt` spacing + `9,957` Boltz pairs) | `s4_complex_subunits/` | `ctx-s4` `GO-WITH-CHANGES` (6/6 applied) | Arm 1 `T1`: `1,666,202` pairs (reach figure); `T2`: `129,450`; Arm 2 `T1/T2`: `649/475` | Arm 1 `T1/T2` `contig_scr` `3`/`0` scorable pairs (`0.12%/0.002%` catalog); `gap>50` `28%`; `T3/T4` `7–12%` | **SCORED:** Signal real: **`68%`** (`102/150`) T1, **`60%`** (`46/77`) T2 vs `28%` `gap>50`, `1.9%` base rate. **Rule 9 FAILED** (obs error `32%/40%` vs stated `21%/14%`); Arm 2/3 untestable (`0/9,957`) |
-| **S5** | Phylogeny- & source-controlled habitat & measured-trait CMH | `s5_habitat_traits/` | `ctx-s5` `GO-WITH-CHANGES` (6/6 applied) | `HABITAT_BIOME` `T1+T2`: `1,665` rows (`1,554` distinct fams, `"associated with"` only); **measured traits: `0` replicated (negative)** | `phylo_corrected_clade_permuted` `3` vs `1,665` (tests within-stratum CMH null only); traits `29` exploratory vs `10` permuted | `[PENDING SCORER: ctx_s5/result.md]` |
-| **S6** | Within-species locus replacements & accessory units (`882` ATB species) | `s6_within_species/` | `ctx-s6` `GO-WITH-CHANGES` (7/7 applied) | Swaps: **near-negative** (`45` multi-genus non-hom pairs); Accessory units (**reach only**): `102,611` multi-genus pairs | Swaps `moved_var_scr` `0` multi-genus (`31` vs `59,188` single-sp); Accessory `contig_scr` `1.9–3.6%` multi-genus | `[PENDING SCORER: ctx_s6/result.md]` |
+| **S5** | Phylogeny- & source-controlled habitat & measured-trait CMH | `s5_habitat_traits/` | `ctx-s5` `GO-WITH-CHANGES` (6/6 applied) | `HABITAT_BIOME` `T1+T2`: `1,665` rows (`1,554` distinct fams; `"associated with"` only); **measured traits: `0` replicated (negative)** | Within-`(genus, source, comp_bin)` permutation `3` vs `1,665` (does not rule out within-genus same-study confounding) | **SCORED/RECOUNTED:** All counts reproduced; traits not testable (`0` on hidden key, power-limited negative); habitat links are associations, not functions |
+| **S6** | Within-species locus replacements & accessory units (`882` ATB species) | `s6_within_species/` | `ctx-s6` `GO-WITH-CHANGES` (7/7 applied) | Swaps: **`45` cross-genus unrelated pairs**; Accessory units (**reach only**): `102,611` multi-genus pairs | Swaps `moved_var_scr` `0` multi-genus; Accessory `contig_scr` `1.9–3.6%` multi-genus | **SCORED:** **Unrelated swaps not testable on hidden families** (`0` cross-genus scorable; `1/1` EC4, `1/5` KO single-sp). Related (homolog) swaps `~90%` (`21/23` EC4, `45/49` KO) — no context gain |
 | **S7** | Sub-domain GO taxon & trait rules (`v1_combined` & `v2_split`) | `s7_lineage_rules/` | `ctx-s7` & `ctx-s7-r2` `GO-WITH-CHANGES` (confirmed) | Catalog lineage-consistency audit (NOT errors): `146` (`v1`) / `145` (`v2`) removal candidates, `~2,600` flags; `3` rules untested | Held-out shuffled organisms: `16/15` flagged (`6/6` true); catalog `wrong_lineage` `12.5–14.3×` (`565–646×` `>=0.70`); `label_perm` med `7,224–12,715` | **SCORED:** **Held-out test: `0` of `3,677` proteins affected; benefit not measurable** (`0` harm; all catalog counts & `0` mismatches reproduced) |
 
 ---
@@ -45,8 +45,8 @@ Built once under `/scratch/project/k10018/gspa-v3/gspa-v9.7-context/shared/` (re
 | `s5_habitat_traits` | `4` | `1,854s` (`1,848` / `6`) | `0.52` | `98.9` | `197.8` | `7s` | `0.00` |
 | `s6_within_species` | `72` | `39,492s` (`39,406` / `86`) | `10.97` | `2,106.2` | `4,212.5` | `43s` | `0.00` |
 | `s7_lineage_rules` | `11` | `1,908s` (`128` / `1,780`) | `0.53` | `101.8` | `203.5` | `158s` | `0.00` |
-| `cleanup` | `1` | `0s` | `0.00` | `0.0` | `0.0` | `[PENDING: ctx_cleanup]` | `0.00` |
-| **TOTAL** | **`347`** | **`214,068s`** | **`59.46`** | **`11,417.0`** | **`22,833.9`** | **`[PENDING]`** | **`0.00`** |
+| `cleanup` | `4` | `0s` | `0.00` | `0.0` | `0.0` | `3,415s` | `0.00` |
+| **TOTAL** | **`350`** | **`214,068s`** | **`59.46`** | **`11,417.0`** | **`22,833.9`** | **`3,927s`** | **`0.00`** |
 
 *(Budget utilization: **`1.14%`** of the `1,000,000` core-hour budget.)*
 
@@ -193,18 +193,20 @@ Scored once on the `141` held-out *E. coli* K-12 Complex Portal complexes (`374`
 ### 7.1 What Was Run, Controls & Departures
 - **Frozen archive (`/project/k10018/gspa-v3/gspa-v9.7-context/frozen/s5_habitat_traits/`):** `s5_habitat_traits_predictions.parquet` (`20,151,648` B, SHA-256 `97768688…`), `s5_02_cmh_audit.json` (`61fd398e…`), `FROZEN.json`.
 - **Method:** Stratified Cochran–Mantel–Haenszel (CMH) over `(genus_id, source_db, comp_bin)` across `11,875,942` families (`n_genera >= 3`) against `35` habitat biomes (`253,053` habitat-labelled genomes; `7,189` clones collapsed), `7` habitat extremes (`38,139` genomes), and `155` BacDive/ProTraits measured assays (`2,324` BacDive + `499` ProTraits matched strains). Fixed pre-specified cut-offs requiring split-phylum replication (`z >= 2.576` in both phylum halves) AND `>= 2` independent source collections (`z >= 1.96`).
-- **Controls & caveats:** `phylo_corrected_clade_permuted` permutes labels inside `(genus_id, source_db, comp_bin)` (the exact CMH null — validates p-value calibration, NOT absence of within-genus confounding); `label_permuted` swaps family IDs of emitted rows. Uncorrected CMH hits are matched `91%–100%` by the within-stratum null (`s5_02_cmh_audit.json`). Absent columns (`seq_only_call`, `seq_comparison`, `score`, `stated_error_dev`) and departures (`>= 300` biome rep floor, `>= 3` genera, no tax-family strata, no 5-fold split, `ATB` `comp_bin = 'unassessed'`) are documented in `FROZEN.json`.
+- **Controls & caveats:** `phylo_corrected_clade_permuted` permutes labels inside `(genus_id, source_db, comp_bin)` — it validates CMH calibration under the within-stratum null, **not** absence of confounding between related species of one genus sampled in one study. The second control (family-ID swap) has the same row count as real by construction and tests nothing here, so it is omitted from all tables. Uncorrected CMH hits are matched `91%–100%` by the within-stratum null (`s5_02_cmh_audit.json`). Absent columns (`seq_only_call`, `seq_comparison`, `score`, `stated_error_dev`) and departures (`>= 300` biome rep floor, `>= 3` genera, no tax-family strata, no 5-fold split, `ATB` `comp_bin = 'unassessed'`) are documented in `FROZEN.json`.
 
 ### 7.2 Reach & Power-Limited Negative on Measured Traits (`s5_02_cmh_audit.json`)
-- **Habitat biomes (`HABITAT_BIOME`, wording strictly `"associated with"`, no accuracy claim — no habitat truth key exists):**
-  - Headline `T1 + T2`: **`1,665`** real rows (`604` `T1` + `1,061` `T2`) vs **`3`** `phylo_corrected_clade_permuted` (`1` `T1` + `2` `T2`).
-  - Distinct families: **`571` `T1`**, **`1,011` `T2`**, **`1,554` `T1 ∪ T2`** (unchanged whether or not nested `desert-arid` [`26`] and `chicken-gut` [`21`] subsets are excluded).
-  - Per-stratum (`T1` / `T2` distinct families): `E 6 / 16`, `F 348 / 624`, `G 158 / 313`, `P 59 / 58`.
+- **Habitat biomes (`HABITAT_BIOME`, wording strictly `"associated with habitat X after correcting for relatedness and data source"`, no function claim):**
+  - Headline `T1 + T2`: **`1,665`** real rows (`604` `T1` + `1,061` `T2`) vs **`3`** `phylo_corrected_clade_permuted` (`1` `T1` + `2` `T2`). *(Caveat: within-genus label permutation does not rule out confounding between related species of one genus sampled in one study.)*
+  - Distinct families: **`571` `T1`**, **`1,011` `T2`**, **`1,554` `T1 ∪ T2`** (unchanged whether or not nested `desert-arid` [`26`] and `chicken-gut` [`21`] subsets are excluded). Largest targets: human gut (`237`), engineered wastewater (`215`), cow rumen (`160`), freshwater (`133`), pig gut (`122`).
+  - Per-stratum (`T1` / `T2` rows [distinct families]): `E 7/16 [6/16]`, `F 373/662 [348/624]`, `G 165/325 [158/313]`, `P 59/58 [59/58]`.
 - **Habitat extremes (`HABITAT_EXTREME`):** `5` real (`1` `T1`, `4` `T2`, all `arid`) vs `0` clade-permuted.
-- **Measured traits (`TRAIT_BACDIVE_ENZYME` & `TRAIT_PROTRAITS_CARBON`) — Power-Limited Negative:** Only `31` BacDive enzyme assays and `0` ProTraits carbon assays passed `>= 10+ / >= 10-` & `>= 2` discordant strata (`8/31` lack an EC number; `cytochrome oxidase` carries retired EC `1.9.3.1`). Result: **`0` replicated `T1+T2` hits**; `29` exploratory `T3_TRAIT_EXPLORATORY` rows (`1 E, 21 F, 7 G`) vs `10` clade-permuted (`0/2` exact EC match on `dev`).
+- **Measured traits (`TRAIT_BACDIVE_ENZYME` & `TRAIT_PROTRAITS_CARBON`) — Power-Limited Negative:** Only `31` BacDive enzyme assays and `0` ProTraits carbon assays passed `>= 10+ / >= 10-` & `>= 2` discordant strata (`8/31` lack an EC number; `cytochrome oxidase` carries retired EC `1.9.3.1`). Result: **`0` replicated `T1+T2` hits**; `29` exploratory `T3_TRAIT_EXPLORATORY` rows (`1 E, 21 F, 7 G`) vs `10` clade-permuted.
 
-### 7.3 Scorer Recount & Blind Scoring of Exploratory Trait Rows (`results/ctx_s5.md`)
-`[PENDING SCORER: score_requests/ctx_s5/result.md]`
+### 7.3 Scorer Recount & Blind Check of Trait Arm (`score_requests/ctx_s5/result.md`, `results/ctx_s5.md`)
+- **All counts reproduced identically** from frozen `s5_habitat_traits_predictions.parquet` (`97768688…`, `358,605` rows): `1,665` habitat headline rows (`604` strong, `1,061` second tier; `571` and `1,011` families) vs `3` in the within-`(genus, source, completeness)` permutation; every real headline row verified to satisfy all stated cuts (`>= 3` discordant genera, `>= 2` phyla, `>= 2` source collections, `q <= 0.01`, `OR >= 2.0`, both phylum halves, `0` single-genus).
+- **Enzyme-trait blind check:** **Not testable** (`0` trait rows fall on a hidden family); with `0` replicated rows, the measured-trait arm is confirmed as a power-limited negative.
+- **Mandatory reading:** Habitat associations are statistically sound against the within-stratum control and survive source-collection and completeness stratification, but they are **associations, not function statements** (nothing says what any of the `1,554` families does). Association statistics were recounted from the frozen table, not recomputed from genomes.
 
 ---
 
@@ -218,15 +220,27 @@ Scored once on the `141` held-out *E. coli* K-12 Complex Portal complexes (`374`
 
 ### 8.2 Reach & Controls (`s6_05_audit.json`)
 - **Within-species locus replacements (`s6_swaps_predictions.parquet`) — Near-Negative at Cross-Genus Scale:**
-  - Multi-genus non-homologous swaps (`n_genera >= 2`): ONLY **`44`** `T1` (`7` tuning, `8` heldout, `29` both) + **`1`** `T1B` = **`45`** pairs (`0` `moved_var_scrambled`), producing `27` directed function rows across `20` targets (`67` total hidden catalog families across ALL tiers).
-  - Single-genus non-homologous swaps (excluded from Change A headline): `1,159` `T2` + `45` `T3` multi-species (`0` `moved_var_scrambled`), plus `48` multi-slot (`4` control) and `59,188` `SINGLE_SPECIES_ONLY` (`31` `moved_var_scrambled`, `1,909×` drop).
-  - Tuning-only dev per-statement accuracy (`real` vs `label_permuted`): `GO_MF` `63/75 (0.840)` vs `9/58 (0.155)`, `EC4` `12/18 (0.667)` vs `0/12`, `KO` `14/23 (0.609)` vs `0/22`, `SUB` `3/3` vs `0/1`.
+  - Multi-genus non-homologous swaps (`n_genera >= 2`): ONLY **`44`** `T1` (`7` tuning, `8` heldout, `29` both) + **`1`** `T1B` = **`45`** pairs (`0` `moved_var_scrambled`), producing `27` directed function rows across `20` targets.
+  - Single-genus non-homologous swaps (excluded from Change A headline): `1,159` `T2` + `45` `T3` multi-species (`0` `moved_var_scrambled`), plus `48` multi-slot (`4` control) and `59,188` `SINGLE_SPECIES_ONLY` (`31` `moved_var_scrambled`, `1,909×` drop). *(No accuracy figure is claimed for unrelated replacements; looser tuning-dev numbers are dropped per scorer instruction.)*
 - **Within-species accessory units (`s6_accessory_units_predictions.parquet`) — Reach Only (No Accuracy Test):**
   - Multi-genus (`is_single_genus = False`): `T1` `61,350` real vs `2,169` `contig_scrambled` (`3.54%`) / `1` `moved_var` / `0` `genome_scrambled`; `T2` `37,636` vs `770` (`2.05%`); `T2B` `3,625` vs `131` (`3.61%`).
   - Single-genus: `T3` `231,796` (`1.89%` `contig_scr`), `T4` `51,237` (`2.06%`), `SINGLE_SPECIES_ONLY*` `1,990,532` (`7.59%`).
 
-### 8.3 Blind Sealed Scores (`results/ctx_s6.md`)
-`[PENDING SCORER: score_requests/ctx_s6/result.md]`
+### 8.3 Blind Sealed Scores (`score_requests/ctx_s6/result.md`, `results/ctx_s6.md`)
+Scored once on the hidden half of `targets_ctx.tsv` (hashes verified; `0` label-donor leaks across `1,566` pair rows; all `592` rows on listed families redacted):
+
+| Category | `real` | `label_permuted` |
+|---|---:|---:|
+| Unrelated protein replacement, `n_genera >= 2` tiers | **`0` scorable** | `0` |
+| Unrelated protein replacement (`SINGLE_SPECIES_ONLY`), `EC4` statements right | `1 / 1` | `0 / 1` |
+| Unrelated protein replacement (`SINGLE_SPECIES_ONLY`), `KO` statements right | `1 / 5` (`1` of `4` fams) | `0 / 4` |
+| Related protein replacement *(homologous, excluded from headline)*, `EC4` | `21 / 23` (`19` of `19` fams) | `0 / 8` |
+| Related protein replacement *(homologous, excluded from headline)*, `KO` | `45 / 49` (`20` of `23` fams) | `0 / 40` |
+
+- **Verified conclusions (mandatory wording):**
+  - **`"Within-species replacement by unrelated proteins: 45 cross-genus pairs in 882 species; not testable on hidden families."`** Five families in the single-species tier (`1/1` EC4, `1/5` KO) are too few for any rate; no accuracy figure is reported for unrelated replacements.
+  - **Locus logic works for homologs, not as a context gain:** Homologous replacements transfer labels at `~90%` (`21/23` EC4, `45/49` KO vs `0` permuted), but sequence search already finds these proteins.
+  - **Accessory units:** Counts recounted, no accuracy test exists — **reach only**.
 
 ---
 
@@ -279,7 +293,16 @@ Run once per rule set by the scorer with frozen `s7_apply_rules_to_predictions.p
 
 ## 11. Scratch Clean-Up & `/project` Archival Accounting (`scratch_cleanup_audit_ctx.json`)
 
-`[PENDING: fill exact BEFORE/AFTER bytes, file counts, removed intermediates, moved shared_refs, and packed logs from /project/k10018/gspa-v3/gspa-v9.7-context/scratch_cleanup_audit_ctx.json once ctx_shared_cleanup.sbatch completes.]`
+Executed on Shaheen `dtn` (`16617074`, `16617091`, commit `26b6fd42`; audit at `/project/k10018/gspa-v3/gspa-v9.7-context/scratch_cleanup_audit_ctx.json`), obeying Robert's Scratch Clean-Up Rule (`LOOP_PROTOCOL.md`):
+- **Frozen archive integrity (read-only verification):** All **`34` frozen files across all `7/7` streams** under `/project/k10018/gspa-v3/gspa-v9.7-context/frozen/s1..s7/` verified bit-for-bit identical against their `FROZEN.json` SHA-256 checksums (`16617074`; sizes re-checked in `16617091`).
+- **Scratch size & file-count reduction (`gspa-v9.7-context/`):**
+  - Before per-stream freezes & shared clean-up: **`> 1.45 TiB`** (`~1.4 TiB` orphaned S7 DuckDB spill `_tmp_ddb_s7_4072187` cleaned in `16617066` + stream `work/` dirs cleaned inside each freeze job + `50.837 GiB` across `949` files in `shared/`, `logs/`, `s5/refs`, `s6/ref_swap45_code` measured at start of `16617074`).
+  - After clean-up (`16617091`): **`6,892,555` B (`6.57 MiB`) across `648` files** (`public/` `4.35 MiB` / `9` files; `scripts/` `2.03 MiB` / `184` files; `logs/` `0.20 MiB` / `447` files; `MOVED_TO.txt` pointers in `shared/` & `s1..s7/`). Well below the `< 1,000`-file cap; user `kuq` dropped from `7.692 TiB` to `5.879 TiB` (`511,243 / 1,024,000` files).
+- **Moves & removals recorded (every old path carries `MOVED_TO.txt`):**
+  - `shared/` reusable read-only references (`29` files incl. `refs_ctx/` `14` files, `1,156.5 MiB`) -> SHA-256 verified at `/project/k10018/gspa-v3/gspa-v9.7-context/shared_refs/` (`31` total files, `1,156,716,224` B incl. `s5_habitat_refs.tar.gz` [`169,502` B] & `s6_ref_swap45_code.tar.gz` [`21,534` B]).
+  - `shared/` regenerable intermediates removed after all 7 streams froze (`15` items, **`49.75 GiB`**): `catalog_reps_multi.faa` (`14G`), `catalog_reps_md5_index.parquet` (`1.3G`), `mmseqs_catalog_db/` (`9.8G`), `neighbour_graph_3arm_{real,contig_scrambled,genome_scrambled}.parquet` (`18.9G`), `flank_brackets_3arm_*.parquet` (`1.2G`), `fam_genome_presence_s5.parquet` (`3.2G`), `fam_lineage_presence_ge2.parquet` (`2.5G`), `donor_labels_*.parquet` (`445M`).
+  - `s1..s7` frozen folders -> `/project/k10018/gspa-v3/gspa-v9.7-context/frozen/<stream>/` (`work/` cleaned in each stream's `dtn` freeze job).
+  - `logs/` -> `256` logs (`65,244` B) packed into SHA-256-verified `/project/k10018/gspa-v3/gspa-v9.7-context/logs/logs_ctx_round_s1_s7.tar.gz` (`8,573` B, SHA `46d561402a1c…`); `444` tiny logs (`0.20 MiB`) left in place after a 60s Lustre OST read timeout guard (all `< 1,000` files).
 
 ---
 
