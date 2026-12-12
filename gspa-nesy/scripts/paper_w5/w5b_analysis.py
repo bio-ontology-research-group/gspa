@@ -242,6 +242,7 @@ for i in range(20):
 p2all = {**calls["pass2_new_t1"], **calls["pass2_upgraded"]}
 
 arms = {}
+changed_fams = []
 rows = []
 for k in eligible:
     mods = key_mods[k]
@@ -261,7 +262,19 @@ for k in eligible:
         r["pred_ctrl_contigscr"] = predict(s, mods, fills(s, calls["p1_contig_scrambled"]))
         for i, pd_ in enumerate(perm_dicts):
             r[f"pred_ctrl_modperm_{i}"] = predict(s, mods, fills(s, pd_))
+        if r["pred_ii"] != r["pred_i"]:
+            for f in strain_fams[s]:
+                if f in calls["p1_real"] and calls["p1_real"][f] in mods and calls["p1_real"][f] not in own_mods.get(f, set()):
+                    changed_fams.append((f, calls["p1_real"][f], k, s, int(r["pred_ii"] == y)))
         rows.append(r)
+with open(f"{O}/w5b_wrong_to_right_families.tsv", "w", newline="") as fo:
+    w = csv.writer(fo, delimiter="\t", lineterminator="\n")
+    w.writerow(["fam_id", "module", "trait_key", "bacdive_id", "change_is_wrong_to_right"])
+    w.writerows(x for x in changed_fams if x[4] == 1)
+with open(f"{O}/w5b_changed_families_all.tsv", "w", newline="") as fo:
+    w = csv.writer(fo, delimiter="\t", lineterminator="\n")
+    w.writerow(["fam_id", "module", "trait_key", "bacdive_id", "change_is_wrong_to_right"])
+    w.writerows(changed_fams)
 log("prediction rows", len(rows))
 cols = list(rows[0].keys())
 with open(f"{O}/w5b_predictions.tsv", "w", newline="") as f:
