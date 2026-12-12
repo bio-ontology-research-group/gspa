@@ -482,7 +482,7 @@ def mode_build() -> None:
         "n_layerB_pillars_default_display": pa.array(c_ndisp, type=pa.int32()),
     })
 
-    # Assert exact parity with v9.6.1 rev 2 on all 8 individual pillar booleans for every v9.6.1 family!
+    # Assert exact v9.6.1 rev 2 default-display total & additive pathway delta!
     assert v961_any_disp == 1054869, f"Expected 1,054,869 v9.6.1 rev 2 shown fams, got {v961_any_disp}"
     assert v97_any_disp == v961_any_disp + pw_disp_new_fams_total
     out_sum = V97_REL / "v97_layerB_summary_by_family.parquet"
