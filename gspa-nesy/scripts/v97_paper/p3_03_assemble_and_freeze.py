@@ -43,6 +43,7 @@ FROZEN_FILES = [
     "p3_thinning_catalog_summary.tsv",
     "p3_thinning_dev_thinned_away.tsv",
     "p3_pass2_full_predictions.parquet",
+    "p3_pass2_5fold_dev_masked_eval.parquet",
     "p3_pass2_thin50_hidden_preds.parquet",
     "p3_pass2_thin50_summary.tsv",
     "p3_audit.json",
