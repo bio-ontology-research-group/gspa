@@ -22,6 +22,8 @@ PAPER_SHARED = Path("/scratch/project/k10018/gspa-v3/gspa-v9.7-paper/shared")
 
 FROZEN_FILES = [
     "p4_step_predictions.parquet",
+    "p4_struct_targets_fold_only.parquet",
+    "p4_01_audit.json",
     "p4_audit.json",
 ]
 

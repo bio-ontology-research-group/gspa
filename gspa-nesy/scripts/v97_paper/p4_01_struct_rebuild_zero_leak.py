@@ -274,11 +274,36 @@ FROM (
     FROM read_parquet('{v5_t1prok_pq}') p
     INNER JOIN id_bridge bq ON p.fam_id = bq.raw_id
     INNER JOIN s2_pw_fams pw ON bq.v951_id = pw.fam_id
-    INNER JOIN id_bridge bt ON p.target = bt.raw_id
+    LEFT JOIN id_bridge bt ON p.target = bt.raw_id
     LEFT JOIN hub_t h ON p.target = h.target
-    WHERE h.target IS NULL AND bt.v951_id != pw.fam_id AND p.bits >= 80.0 AND p.evalue <= 1e-3
+    WHERE h.target IS NULL AND COALESCE(bt.v951_id, p.target) != pw.fam_id AND p.bits >= 80.0 AND p.evalue <= 1e-3
 ) u
 GROUP BY fam_id;
+
+-- Track targets with >=30% hit strictly to excluded HUB_* templates (for transparent disclosure!)
+CREATE TEMP TABLE hub_ge30_fams AS
+SELECT DISTINCT fam_id FROM (
+    SELECT pw.fam_id
+    FROM read_parquet('{FAM_ACTIVESITE_PQ}') f
+    INNER JOIN id_bridge b ON f.fam_id = b.raw_id
+    INNER JOIN s2_pw_fams pw ON b.v951_id = pw.fam_id
+    INNER JOIN hub_t h ON f.target = h.target
+    WHERE f.bits >= 80.0 AND f.evalue <= 1e-3 AND f.fident >= 0.30
+    UNION ALL
+    SELECT pw.fam_id
+    FROM read_parquet('{v5_sprot_pq}') s
+    INNER JOIN id_bridge b ON s.fam_id = b.raw_id
+    INNER JOIN s2_pw_fams pw ON b.v951_id = pw.fam_id
+    INNER JOIN hub_t h ON s.target = h.target
+    WHERE s.bits >= 80.0 AND s.evalue <= 1e-3 AND s.fident >= 0.30
+    UNION ALL
+    SELECT pw.fam_id
+    FROM read_parquet('{v5_t1prok_pq}') p
+    INNER JOIN id_bridge bq ON p.fam_id = bq.raw_id
+    INNER JOIN s2_pw_fams pw ON bq.v951_id = pw.fam_id
+    INNER JOIN hub_t h ON p.target = h.target
+    WHERE p.bits >= 80.0 AND p.evalue <= 1e-3 AND p.fident >= 0.30
+) u;
 
 -- EC3 hits strictly for S2 T1/T2 families, physically excluding ALL 165,902 banned t1prok suppliers!
 CREATE TEMP TABLE raw_ec3 AS
@@ -460,6 +485,11 @@ COPY (
     UNION ALL SELECT 'w4_targets_t1', COUNT(*)::BIGINT FROM w4_targets WHERE pathway_tier_group = 'T1'
     UNION ALL SELECT 'w4_targets_t2_nonF', COUNT(*)::BIGINT FROM w4_targets WHERE pathway_tier_group = 'T2_nonF'
     UNION ALL SELECT 'w4_targets_t2_F', COUNT(*)::BIGINT FROM w4_targets WHERE pathway_tier_group = 'T2_F'
+    UNION ALL SELECT 'w4_targets_stratum_E', COUNT(*)::BIGINT FROM w4_targets WHERE stratum = 'E'
+    UNION ALL SELECT 'w4_targets_stratum_F', COUNT(*)::BIGINT FROM w4_targets WHERE stratum = 'F'
+    UNION ALL SELECT 'w4_targets_stratum_G', COUNT(*)::BIGINT FROM w4_targets WHERE stratum = 'G'
+    UNION ALL SELECT 'w4_targets_stratum_P', COUNT(*)::BIGINT FROM w4_targets WHERE stratum = 'P'
+    UNION ALL SELECT 'w4_targets_with_excluded_hub_ge30', COUNT(*)::BIGINT FROM w4_targets wt INNER JOIN hub_ge30_fams hg ON wt.fam_id = hg.fam_id
     UNION ALL SELECT 'w4_targets_sprot_supplier', COUNT(*)::BIGINT FROM w4_targets WHERE struct_supplier_type = 'reviewed_sprot'
     UNION ALL SELECT 'w4_targets_t1prok_supplier', COUNT(*)::BIGINT FROM w4_targets WHERE struct_supplier_type = 'catalog_t1prok'
     UNION ALL SELECT 'w4_baseline_hi300_ec4_fams', COUNT(*)::BIGINT FROM read_parquet('{out_base_ec4_pq}')
