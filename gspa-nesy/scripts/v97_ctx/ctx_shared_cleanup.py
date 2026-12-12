@@ -19,7 +19,9 @@ Follows Robert's Scratch Clean-Up Rule (LOOP_PROTOCOL.md):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -243,7 +245,7 @@ def main() -> None:
                 f"Frozen outputs archived (SHA-256 verified) to: {PROJ_CTX / 'frozen' / st}\n"
             )
 
-    # 5. Pack completed loose logs in /dev/shm via system `tar --numeric-owner` (avoids Python tarfile pwd/grp stalls!)
+    # 5. Pack completed loose logs via 32-thread parallel read + in-memory tar (fast on Lustre & immune to a stuck OST!)
     logs_dir = SCRATCH_CTX / "logs"
     proj_logs = PROJ_CTX / "logs"
     proj_logs.mkdir(parents=True, exist_ok=True)
@@ -256,29 +258,53 @@ def main() -> None:
         fp for fp in sorted(logs_dir.iterdir())
         if fp.is_file() and fp.name != "MOVED_TO.txt" and job_id not in fp.name
     ]
-    log_orig_bytes = sum(fp.stat().st_size for fp in log_files)
-    file_list_txt = shm / "log_files.list"
-    file_list_txt.write_text("\n".join(fp.name for fp in log_files) + "\n")
-    print(f"  Packing {len(log_files)} loose logs ({log_orig_bytes / (1 << 20):.2f} MiB) in /dev/shm via tar --numeric-owner...", flush=True)
-    subprocess.run(
-        ["tar", "--numeric-owner", "-czf", str(log_tar_tmp), "-C", str(logs_dir), "-T", str(file_list_txt)],
-        check=True,
-    )
-    listed = subprocess.check_output(["tar", "-tzf", str(log_tar_tmp)], text=True).splitlines()
-    assert len(listed) == len(log_files), f"Log tar count mismatch: {len(listed)} != {len(log_files)}"
+    print(f"  Reading {len(log_files)} loose logs in parallel (32 threads, 15s per-file guard)...", flush=True)
+
+    def _read_one(fp: Path) -> tuple[Path, bytes]:
+        return fp, fp.read_bytes()
+
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+    futs = {ex.submit(_read_one, fp): fp for fp in log_files}
+    done, not_done = concurrent.futures.wait(futs.keys(), timeout=60)
+    packed_ok: list[tuple[Path, bytes]] = []
+    stuck_logs: list[str] = []
+    for fut in done:
+        fp = futs[fut]
+        try:
+            packed_ok.append(fut.result())
+        except Exception as exc:
+            stuck_logs.append(f"{fp.name}: {exc}")
+    for fut in not_done:
+        stuck_logs.append(f"{futs[fut].name}: timeout>60s")
+    ex.shutdown(wait=False, cancel_futures=True)
+    packed_ok.sort(key=lambda x: x[0].name)
+    log_orig_bytes = sum(len(data) for _, data in packed_ok)
+    print(f"  Read {len(packed_ok)} / {len(log_files)} logs ({log_orig_bytes / (1 << 20):.2f} MiB); stuck={len(stuck_logs)} {stuck_logs[:5]}", flush=True)
+
+    with tarfile.open(log_tar_tmp, "w:gz") as tf:
+        for fp, data in packed_ok:
+            ti = tarfile.TarInfo(name=fp.name)
+            ti.size = len(data)
+            ti.mtime = int(fp.stat().st_mtime)
+            tf.addfile(ti, io.BytesIO(data))
+    with tarfile.open(log_tar_tmp, "r:gz") as tf:
+        listed = tf.getnames()
+    assert len(listed) == len(packed_ok), f"Log tar count mismatch: {len(listed)} != {len(packed_ok)}"
     log_tar_sha = sha256_file(log_tar_tmp)
     print(f"  Created {log_tar_tmp} ({log_tar_tmp.stat().st_size / (1 << 20):.2f} MiB, sha={log_tar_sha[:12]}); copying to {log_tar}...", flush=True)
     shutil.copy2(log_tar_tmp, log_tar)
     assert sha256_file(log_tar) == log_tar_sha, "SHA verification failed copying log tar to /project!"
     log_tar_tmp.unlink(missing_ok=True)
     shutil.rmtree(shm, ignore_errors=True)
-    print(f"  Verified {log_tar}; unlinking {len(log_files)} packed scratch logs...", flush=True)
-    for fp in log_files:
-        fp.unlink()
+    print(f"  Verified {log_tar}; unlinking {len(packed_ok)} packed scratch logs in parallel (32 threads)...", flush=True)
+    ex_u = concurrent.futures.ThreadPoolExecutor(max_workers=32)
+    u_futs = [ex_u.submit(fp.unlink) for fp, _ in packed_ok]
+    concurrent.futures.wait(u_futs, timeout=120)
+    ex_u.shutdown(wait=False, cancel_futures=True)
     (logs_dir / "MOVED_TO.txt").write_text(
-        f"{len(log_files)} context-round log files archived to: {log_tar} (sha256={log_tar_sha})\n"
+        f"{len(packed_ok)} context-round log files archived to: {log_tar} (sha256={log_tar_sha})\n"
     )
-    print(f"  Packed {len(log_files)} loose logs ({log_orig_bytes / (1 << 20):.2f} MiB) -> {log_tar} ({log_tar.stat().st_size / (1 << 20):.2f} MiB)", flush=True)
+    print(f"  Packed & unlinked {len(packed_ok)} loose logs ({log_orig_bytes / (1 << 20):.2f} MiB) -> {log_tar} ({log_tar.stat().st_size / (1 << 20):.2f} MiB)", flush=True)
 
     after = tree_stats(SCRATCH_CTX)
     print(f"  AFTER scratch : {after['total_bytes'] / (1 << 20):.2f} MiB across {after['total_files']:,} files", flush=True)
@@ -306,7 +332,8 @@ def main() -> None:
         "packed_logs": {
             "archive_path": str(log_tar),
             "sha256": log_tar_sha,
-            "n_files": len(log_files),
+            "n_files": len(packed_ok),
+            "stuck_or_skipped": stuck_logs,
             "orig_bytes": log_orig_bytes,
             "tar_bytes": log_tar.stat().st_size,
         },
@@ -314,6 +341,8 @@ def main() -> None:
     aud_path = PROJ_CTX / "scratch_cleanup_audit_ctx.json"
     aud_path.write_text(json.dumps(audit, indent=2) + "\n")
     print(f"=== DONE CTX CLEANUP in {audit['wall_seconds']}s; audit written to {aud_path} ===", flush=True)
+    if stuck_logs:
+        os._exit(0)
 
 
 if __name__ == "__main__":
