@@ -24,7 +24,8 @@ mkdir -p $T $W/map
 trap 'rm -rf $T' EXIT
 echo "task $SLURM_ARRAY_TASK_ID member $MEM size $SIZE offset $OFF start $(date -u +%FT%TZ)"
 EXT=faa; [ "$KIND" = gz ] && EXT=faa.gz
-tail -c +$((OFF+1)) "$TAR" | head -c "$SIZE" > $T/shard.$EXT
+dd if="$TAR" of=$T/shard.$EXT bs=16M iflag=skip_bytes,count_bytes skip=$OFF count=$SIZE status=none
+[ "$(stat -c %s $T/shard.$EXT)" = "$SIZE" ] || { echo "size mismatch"; exit 2; }
 ls -l $T/shard.$EXT
 $DIAMOND makedb --in $T/shard.$EXT -d $T/shard -p 192 --quiet
 rm -f $T/shard.$EXT
