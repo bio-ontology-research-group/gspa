@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tarfile
 import time
 from pathlib import Path
@@ -242,10 +243,13 @@ def main() -> None:
                 f"Frozen outputs archived (SHA-256 verified) to: {PROJ_CTX / 'frozen' / st}\n"
             )
 
-    # 5. Pack completed loose logs in /dev/shm into one SHA-256-verified archive on /project/
+    # 5. Pack completed loose logs in /dev/shm via system `tar --numeric-owner` (avoids Python tarfile pwd/grp stalls!)
     logs_dir = SCRATCH_CTX / "logs"
     proj_logs = PROJ_CTX / "logs"
     proj_logs.mkdir(parents=True, exist_ok=True)
+    stale_zero = proj_logs / "logs_ctx_round_s1_s7.tar.gz"
+    if stale_zero.exists() and stale_zero.stat().st_size == 0:
+        stale_zero.unlink()
     log_tar_tmp = shm / "logs_ctx_round_s1_s7.tar.gz"
     log_tar = proj_logs / "logs_ctx_round_s1_s7.tar.gz"
     log_files = [
@@ -253,17 +257,22 @@ def main() -> None:
         if fp.is_file() and fp.name != "MOVED_TO.txt" and job_id not in fp.name
     ]
     log_orig_bytes = sum(fp.stat().st_size for fp in log_files)
-    with tarfile.open(log_tar_tmp, "w:gz") as tf:
-        for fp in log_files:
-            tf.add(fp, arcname=fp.name)
-    with tarfile.open(log_tar_tmp, "r:gz") as tf:
-        packed_names = set(tf.getnames())
-    assert len(packed_names) == len(log_files), f"Log tar count mismatch: {len(packed_names)} != {len(log_files)}"
+    file_list_txt = shm / "log_files.list"
+    file_list_txt.write_text("\n".join(fp.name for fp in log_files) + "\n")
+    print(f"  Packing {len(log_files)} loose logs ({log_orig_bytes / (1 << 20):.2f} MiB) in /dev/shm via tar --numeric-owner...", flush=True)
+    subprocess.run(
+        ["tar", "--numeric-owner", "-czf", str(log_tar_tmp), "-C", str(logs_dir), "-T", str(file_list_txt)],
+        check=True,
+    )
+    listed = subprocess.check_output(["tar", "-tzf", str(log_tar_tmp)], text=True).splitlines()
+    assert len(listed) == len(log_files), f"Log tar count mismatch: {len(listed)} != {len(log_files)}"
     log_tar_sha = sha256_file(log_tar_tmp)
+    print(f"  Created {log_tar_tmp} ({log_tar_tmp.stat().st_size / (1 << 20):.2f} MiB, sha={log_tar_sha[:12]}); copying to {log_tar}...", flush=True)
     shutil.copy2(log_tar_tmp, log_tar)
     assert sha256_file(log_tar) == log_tar_sha, "SHA verification failed copying log tar to /project!"
     log_tar_tmp.unlink(missing_ok=True)
     shutil.rmtree(shm, ignore_errors=True)
+    print(f"  Verified {log_tar}; unlinking {len(log_files)} packed scratch logs...", flush=True)
     for fp in log_files:
         fp.unlink()
     (logs_dir / "MOVED_TO.txt").write_text(
