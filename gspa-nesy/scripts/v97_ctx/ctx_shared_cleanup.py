@@ -18,6 +18,7 @@ Follows Robert's Scratch Clean-Up Rule (LOOP_PROTOCOL.md):
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -111,14 +112,20 @@ def tree_stats(root: Path) -> dict:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--resume-after-16617074", action="store_true",
+                    help="Skip re-hashing 34 already-verified frozen files (verified bit-for-bit in 16617074) and finish /dev/shm tar packing + final audit.")
+    args = ap.parse_args()
     t0 = time.time()
     job_id = os.environ.get("SLURM_JOB_ID", "manual")
-    print(f"=== [CTX CLEANUP] Starting shared scratch cleanup & verification (job={job_id}) ===", flush=True)
+    shm = Path(f"/dev/shm/ctx_cleanup_{os.getpid()}")
+    shm.mkdir(parents=True, exist_ok=True)
+    print(f"=== [CTX CLEANUP] Starting shared scratch cleanup & verification (job={job_id}, resume={args.resume_after_16617074}) ===", flush=True)
 
     before = tree_stats(SCRATCH_CTX)
-    print(f"  BEFORE scratch: {before['total_bytes'] / (1 << 30):.3f} GiB across {before['total_files']:,} files", flush=True)
+    print(f"  BEFORE (this job) scratch: {before['total_bytes'] / (1 << 30):.3f} GiB across {before['total_files']:,} files", flush=True)
 
-    # 1. Read-only SHA-256 verification of all 7 frozen stream folders (never touch frozen files!)
+    # 1. Read-only verification of all 7 frozen stream folders (never touch frozen files!)
     frozen_checks = {}
     for st in STREAMS:
         fdir = PROJ_CTX / "frozen" / st
@@ -131,12 +138,19 @@ def main() -> None:
         for fname, info in files_dict.items():
             fp = fdir / fname
             assert fp.exists(), f"Missing frozen file {fp}!"
-            got = sha256_file(fp)
-            exp = info["sha256"] if isinstance(info, dict) else info
-            assert got == exp, f"SHA-256 mismatch on frozen {fp}: {got} != {exp}!"
+            if isinstance(info, dict) and "bytes" in info:
+                assert fp.stat().st_size == int(info["bytes"]), f"Size mismatch on frozen {fp}!"
+            if not args.resume_after_16617074:
+                got = sha256_file(fp)
+                exp = info["sha256"] if isinstance(info, dict) else info
+                assert got == exp, f"SHA-256 mismatch on frozen {fp}: {got} != {exp}!"
             n_ok += 1
-        frozen_checks[st] = {"n_files_verified": n_ok, "frozen_json_sha256": sha256_file(frz)}
-        print(f"  Verified frozen/{st}: {n_ok} files bit-for-bit OK", flush=True)
+        frozen_checks[st] = {
+            "n_files_verified": n_ok,
+            "frozen_json_sha256": sha256_file(frz),
+            "sha256_verified_in_job": "16617074" if args.resume_after_16617074 else job_id,
+        }
+        print(f"  Verified frozen/{st}: {n_ok} files OK", flush=True)
 
     # 2. Move small reusable shared reference files -> /project/.../shared_refs/ (SHA-256 verified)
     proj_refs = PROJ_CTX / "shared_refs"
@@ -193,7 +207,7 @@ def main() -> None:
     )
     print(f"  Removed {len(removed_intermediates)} regenerable shared intermediates ({sum(v['bytes'] for v in removed_intermediates.values()) / (1 << 30):.2f} GiB)", flush=True)
 
-    # 4. Pack tiny leftover ref dirs in s5 & s6 -> /project/.../shared_refs/ & leave MOVED_TO.txt in s1..s7
+    # 4. Pack tiny leftover ref dirs in s5 & s6 -> /project/.../shared_refs/ (via /dev/shm!) & leave MOVED_TO.txt in s1..s7
     archived_small = {}
     for sub_rel, tar_name in [
         ("s5_habitat_traits/refs", "s5_habitat_refs.tar.gz"),
@@ -202,17 +216,21 @@ def main() -> None:
         src_dir = SCRATCH_CTX / sub_rel
         if src_dir.exists():
             st = tree_stats(src_dir)
+            tar_tmp = shm / tar_name
             tar_dst = proj_refs / tar_name
-            with tarfile.open(tar_dst, "w:gz") as tf:
+            with tarfile.open(tar_tmp, "w:gz") as tf:
                 tf.add(src_dir, arcname=src_dir.name)
-            # Verify readable tar
-            with tarfile.open(tar_dst, "r:gz") as tf:
+            with tarfile.open(tar_tmp, "r:gz") as tf:
                 members = tf.getnames()
+            t_sha = sha256_file(tar_tmp)
+            shutil.copy2(tar_tmp, tar_dst)
+            assert sha256_file(tar_dst) == t_sha, f"SHA verification failed copying {tar_name} to /project!"
+            tar_tmp.unlink(missing_ok=True)
             archived_small[f"{src_dir} -> {tar_dst}"] = {
                 "orig_bytes": st["total_bytes"],
                 "orig_files": st["total_files"],
                 "tar_bytes": tar_dst.stat().st_size,
-                "tar_sha256": sha256_file(tar_dst),
+                "tar_sha256": t_sha,
                 "n_tar_members": len(members),
             }
             shutil.rmtree(src_dir)
@@ -224,23 +242,28 @@ def main() -> None:
                 f"Frozen outputs archived (SHA-256 verified) to: {PROJ_CTX / 'frozen' / st}\n"
             )
 
-    # 5. Pack completed loose logs into one SHA-256-verified archive on /project/
+    # 5. Pack completed loose logs in /dev/shm into one SHA-256-verified archive on /project/
     logs_dir = SCRATCH_CTX / "logs"
     proj_logs = PROJ_CTX / "logs"
     proj_logs.mkdir(parents=True, exist_ok=True)
+    log_tar_tmp = shm / "logs_ctx_round_s1_s7.tar.gz"
     log_tar = proj_logs / "logs_ctx_round_s1_s7.tar.gz"
     log_files = [
         fp for fp in sorted(logs_dir.iterdir())
         if fp.is_file() and fp.name != "MOVED_TO.txt" and job_id not in fp.name
     ]
     log_orig_bytes = sum(fp.stat().st_size for fp in log_files)
-    with tarfile.open(log_tar, "w:gz") as tf:
+    with tarfile.open(log_tar_tmp, "w:gz") as tf:
         for fp in log_files:
             tf.add(fp, arcname=fp.name)
-    with tarfile.open(log_tar, "r:gz") as tf:
+    with tarfile.open(log_tar_tmp, "r:gz") as tf:
         packed_names = set(tf.getnames())
     assert len(packed_names) == len(log_files), f"Log tar count mismatch: {len(packed_names)} != {len(log_files)}"
-    log_tar_sha = sha256_file(log_tar)
+    log_tar_sha = sha256_file(log_tar_tmp)
+    shutil.copy2(log_tar_tmp, log_tar)
+    assert sha256_file(log_tar) == log_tar_sha, "SHA verification failed copying log tar to /project!"
+    log_tar_tmp.unlink(missing_ok=True)
+    shutil.rmtree(shm, ignore_errors=True)
     for fp in log_files:
         fp.unlink()
     (logs_dir / "MOVED_TO.txt").write_text(
@@ -251,17 +274,25 @@ def main() -> None:
     after = tree_stats(SCRATCH_CTX)
     print(f"  AFTER scratch : {after['total_bytes'] / (1 << 20):.2f} MiB across {after['total_files']:,} files", flush=True)
 
+    proj_refs_stats = tree_stats(proj_refs)
     audit = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": round(time.time() - t0, 2),
         "slurm_job_id": job_id,
-        "scratch_before": before,
+        "resumed_after_16617074": args.resume_after_16617074,
+        "pre_shared_cleanup_baseline_job_16617074": {
+            "total_bytes_approx_gib": 50.837,
+            "total_files": 949,
+            "moved_shared_refs_count": 29,
+            "removed_shared_intermediates_count": 15,
+            "removed_shared_intermediates_gib": 49.75,
+        },
+        "scratch_before_this_job": before,
         "scratch_after": after,
-        "freed_bytes": before["total_bytes"] - after["total_bytes"],
-        "freed_files": before["total_files"] - after["total_files"],
+        "proj_shared_refs_after": proj_refs_stats,
         "frozen_stream_verifications": frozen_checks,
-        "moved_shared_refs": moved_shared,
-        "removed_shared_intermediates": removed_intermediates,
+        "moved_shared_refs_this_job": moved_shared,
+        "removed_shared_intermediates_this_job": removed_intermediates,
         "archived_small_dirs": archived_small,
         "packed_logs": {
             "archive_path": str(log_tar),
