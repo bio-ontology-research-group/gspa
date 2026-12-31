@@ -2,6 +2,8 @@
 \documentclass[webpdf,modern,large,namedate]{oup-authoring-template}
 
 \usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
 \DeclareFontShape{OT1}{cmss}{b}{n}{<->ssub * cmss/bx/n}{}
 \DeclareFontShape{OT1}{cmss}{bx}{it}{<->ssub * cmss/bx/sl}{}
 \DeclareFontShape{OT1}{cmss}{m}{it}{<->ssub * cmss/m/sl}{}
@@ -65,7 +67,14 @@
 
 Protein function prediction is one of the most extensively studied problems in bioinformatics. Current methods predict Gene Ontology (GO) annotations \citep{ashburner2000go} from sequence homology \citep{engelhardt2011sifter,kulmanov2020deepgoplus}, protein structures and domains \citep{gligorijevic2021deepfri,kulmanov2022zero}, interaction partners and gene neighbourhoods \citep{you2021graph,safpred}, and pretrained protein language models \citep{lin2023esm2,yuan2023sprofgo}. Benchmark performance is typically assessed on temporal splits following the Critical Assessment of Function Annotation (CAFA) \citep{zhou2019cafa} and on sequence-similarity splits that exclude close homologues. Adapting GOAlpha, the winning ensemble of the CAFA6 competition \citep{goalpha2026}, our genome-scale protein annotation system (GSPA) calibrates each evidence channel separately per GO aspect and reaches performance competitive with leading published predictors across both splits.
 
-Further improvements to single-protein predictors may come less from larger encoders or additional sequence features than from reframing the prediction task itself. Standard predictors assign functions to each protein independently. Yet proteins operate inside an organism whose taxonomy, genomic organization, macromolecular complexes and measured phenotypes jointly constrain the functions of its proteome \citep{tawfiq2026gaef}. This mirrors weakly supervised neuro-symbolic tasks such as MNIST addition \citep{manhaeve2018deepproblog} and ontology-constrained digit recovery \citep{mashkova2026moose,mashkova2026baobab}: observing only the sum of two handwritten digits, or relational properties linking two images without ever labelling either digit, constrains the identity of both images when the model sums the probabilities of all digit assignments consistent with the logical constraints. In protein function prediction, observing a positive catalase assay in a bacterial strain, growth on a specific carbon source, an enzymatic activity in a protein complex or a biosynthetic process in neighbouring genes constrains which proteins in the genome supply the underlying molecular functions without naming the responsible protein.
+Further improvements to single-protein predictors may come less from larger encoders or additional sequence features than from reframing the prediction task itself. Standard predictors assign functions to each protein independently. Yet proteins operate inside an organism whose taxonomy, genomic organization, macromolecular complexes and measured phenotypes jointly constrain the functions of its proteome \citep{tawfiq2026gaef}. This mirrors weakly supervised neuro-symbolic tasks such as MNIST addition \citep{manhaeve2018deepproblog} and ontology-constrained digit recovery \citep{mashkova2026moose,mashkova2026baobab}: observing only the sum of two handwritten digits, or relational properties linking two images without ever labelling either digit, constrains the identity of both images when the model sums the probabilities of all digit assignments consistent with the logical constraints (Fig.~\ref{fig:analogy}A). In protein function prediction, observing a positive catalase assay in a bacterial strain, growth on a specific carbon source, an enzymatic activity in a protein complex or a biosynthetic process in neighbouring genes constrains which proteins in the genome supply the underlying molecular functions without naming the responsible protein (Fig.~\ref{fig:analogy}B).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth,alt={Two-panel schematic comparing weakly supervised MNIST addition by weighted model counting with organism-constrained protein function prediction over the Gene Ontology.}]{fig_mnist_analogy.pdf}
+\caption{\textbf{From weakly supervised MNIST addition to organism-constrained protein function prediction.} (A) In neuro-symbolic MNIST addition and ontology-constrained digit recovery, observing a compositional constraint over unlabelled digits allows weighted model counting (WMC) to sum over all consistent assignments, infer posterior digit probabilities and backpropagate gradients. (B) In protein function prediction, GO axioms and organism-level observations constrain the functions of one or many proteins jointly; signature-grouped exact WMC computes exact posteriors across thousands of GO classes in under 1\,ms per protein.}
+\label{fig:analogy}
+\end{figure*}
 
 Weighted model counting (WMC) provides a unified probabilistic semantics for this inference by summing the weights of truth assignments that satisfy logical formulas \citep{chavira2008wmc,xu2018semantic,ahmed2022semantic}. Recent neuro-symbolic systems such as Moose and Baobab compile ontology axioms into arithmetic circuits for exact, differentiable inference \citep{mashkova2026moose,mashkova2026baobab}. Counting takes time linear in circuit size, but circuit size can grow exponentially with the number of propositional variables \citep{darwiche2011sdd}. Embedding-based methods scale approximately to the full Gene Ontology, whereas general-purpose compiled circuits remain exact only on small relational theories; compiling full GO axioms jointly across thousands of proteins in a genome is intractable with general knowledge compilers.
 
@@ -216,7 +225,33 @@ Calibrated GSPA substantially outperformed sequence-similarity transfer alone on
 
 \subsection{Exact WMC scales to all GO cellular component classes in milliseconds}
 
-Grouping direct assertions by their observation signatures and applying the upper-set M\"obius likelihood transformation (Section~2.4) computed exact posterior probabilities for all 4,058 GO cellular component classes in 0.94\,ms per protein on the temporal split and 0.97\,ms on the sequence-similarity split for four disjunctive observations on a single CPU thread. The nonnegative state recurrence required 2.64\,ms and 2.71\,ms per protein in the same library, and both algorithms agreed with exact enumeration to within $1.1\times 10^{-13}$ (Suppl. Section~S3). Exact WMC over the full cellular component ontology is therefore fast enough for genome-scale inference and differentiable training.
+\begin{algorithm}[t]
+\caption{Signature-grouped exact WMC for all GO classes}
+\label{alg:wmc}
+\small
+\begin{algorithmic}[1]
+\Require Closure matrix $R \in \{0,1\}^{Q \times N}$, direct hazards $\hat h \in \mathbb{R}_{\ge 0}^N$, $k$ observation disjunctions $E_1,\ldots,E_k$, state weights $L \in \mathbb{R}_{\ge 0}^{2^k}$
+\Ensure Exact posterior probabilities $P_L(H_t)$ for all $t \in \{1,\ldots,Q\}$
+\State Assign each assertion $d$ its $k$-bit signature $M_d \subseteq \{1,\ldots,k\}$
+\State Partition assertions into $G$ distinct nonempty signature groups $m$
+\State Compute total group hazards $T_m \gets \sum_{d:M_d=m}\hat h_d$ and per-query inside hazards $I_{tm} \gets \sum_{d\in D(t),\, M_d=m}\hat h_d$ via sparse $R$
+\If{using M\"obius likelihood transform (fast path)}
+  \State Compute upper-set M\"obius coefficients $c_S$ so $L(U)=\sum_{S\supseteq U}c_S$
+  \State For each $S$, set $w_S \gets c_S \exp(-\sum_{m\not\subseteq S} T_m)$ and $Z_L \gets \sum_S w_S$
+  \State $P_L(H_t) \gets \sum_S (w_S / Z_L)\,[1 - \exp(-\sum_{m\subseteq S} I_{tm})]$ for all $t$
+\Else \Comment{nonnegative differentiable recurrence}
+  \State Initialize $P_0(\emptyset) \gets 1$ and $P_t^{(-)}(\emptyset) \gets 1$ for all $t$
+  \For{each nonempty signature $m$}
+    \State $b_m \gets 1 - e^{-T_m}$; $b_{tm}^{(-)} \gets 1 - e^{-(T_m - I_{tm})}$
+    \State Update states $S \to S$ with $(1-b)$ and $S \to S\cup m$ with $b$
+  \EndFor
+  \State $Z_L \gets \sum_S P(S)L(S)$; $Z_L^{(-t)} \gets \sum_S P_t^{(-)}(S)L(S)$
+  \State $P_L(H_t) \gets 1 - \exp(-\sum_{d\in D(t)}\hat h_d)\,Z_L^{(-t)} / Z_L$
+\EndIf
+\end{algorithmic}
+\end{algorithm}
+
+Grouping direct assertions by their observation signatures and applying the upper-set M\"obius likelihood transformation (Algorithm~\ref{alg:wmc}, Section~2.4) computed exact posterior probabilities for all 4,058 GO cellular component classes in 0.94\,ms per protein on the temporal split and 0.97\,ms on the sequence-similarity split for four disjunctive observations on a single CPU thread. The nonnegative state recurrence required 2.64\,ms and 2.71\,ms per protein in the same library, and both algorithms agreed with exact enumeration to within $1.1\times 10^{-13}$ (Suppl. Section~S3). Exact WMC over the full cellular component ontology is therefore fast enough for genome-scale inference and differentiable training.
 
 \subsection{Ontology, topology and domain WMC improves GSPA}
 
@@ -231,6 +266,7 @@ Evaluation & $n$ & Input & WMC & WMC $-$ Input\\
 GOA temporal & 3,444 & 0.5971 & 0.6035 & $[0.0030, 0.0124]$\\
 GOA sequence & 4,909 & 0.5599 & 0.5872 & $[0.0067, 0.0371]$\\
 \midrule
+Swiss-Prot, microbial & 3,294 & 0.5684 & 0.5738 & $+0.0054$\\
 Swiss-Prot, genera & 365 & 0.3987 & 0.4168 & $[0.0073, 0.0328]$\\
 Swiss-Prot, genera \& seq. & 365 & 0.2996 & 0.3702 & $[0.0452, 0.0935]$\\
 \bottomrule
